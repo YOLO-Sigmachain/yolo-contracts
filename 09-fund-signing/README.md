@@ -35,7 +35,7 @@ For a `whitelist-add`, give `show`, `cosign` and `finish` one `--expect-dest ADD
 
 | Fund | Action | What it does | Fee paid by |
 |---|---|---|---|
-| both | `forward [--min-box N]` | Moves accumulation boxes (each block's share) into the fund box. Boxes below N YOLO (default 0.01) are skipped. The smallest block share in the schedule is 0.03 YOLO | proposer |
+| both | `forward [--min-box N]` | Moves accumulation boxes (each block's share) into the fund box. Boxes below N YOLO (default 0.01) are skipped. The smallest block share in the schedule is 0.046875 YOLO | proposer |
 | both | `freeze`, `unfreeze` | Stops or restarts the fund | proposer |
 | treasury | `approve --to A --amount N` | Records a payment. It can be paid 8,641 blocks later (72 hours) and for 20,160 blocks after that | proposer |
 | treasury | `cancel` | Clears the recorded payment, or a recorded migration approval | proposer |

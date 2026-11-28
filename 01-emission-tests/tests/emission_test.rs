@@ -1,4 +1,4 @@
-//! emission_test.rs: ErgoTree evaluation tests for the emission contract v1.3.
+//! emission_test.rs: ErgoTree evaluation tests for the emission contract v1.5.
 //!
 //! ErgoTree compiled offline with ergo-appkit and sigma-state (see the note at
 //! EMISSION_TREE_HEX below), not through a node endpoint. This bypasses sigma-rust's limited
@@ -42,17 +42,27 @@ type Blake2b256 = Blake2b<U32>;
 
 const NANOCOIN: u64 = 1_000_000_000;
 const BLOCKS_PER_HALVING: u32 = 1_051_200; // 1 year (365 d) at 30 s blocks
-const INITIAL_REWARD: u64 = 75 * NANOCOIN;
-const MIN_REWARD: u64 = 1_500_000_000; // 1.5 coins: tail floor
-const NUM_EXPLICIT_HALVINGS: u32 = 6; // arms for halvings 0..5
-const MAX_HALVINGS: u32 = 20; // chain years in the schedule total
+// v1.5 schedule (2026-11-27): 37.5, 18.75, 9.375 YOLO in chain years 1-3,
+// then 4.6875 YOLO per block until the box is empty (about 25 chain years).
+const INITIAL_REWARD: u64 = 37_500_000_000; // 37.5 coins
+const MIN_REWARD: u64 = 4_687_500_000; // 4.6875 coins: tail reward (= INITIAL_REWARD / 8)
+const NUM_EXPLICIT_HALVINGS: u32 = 3; // arms for halvings 0..2
+const CHAIN_YEARS: u32 = 25; // loop bound: the box runs out in chain year 25
+const TAIL_START: u32 = NUM_EXPLICIT_HALVINGS * BLOCKS_PER_HALVING; // 3_153_600
 const TREASURY_PCT: u64 = 4;
 const LP_PCT: u64 = 3;
 
-/// Total supply, locked 2026-11-09 (30 s block package): the schedule total
-/// over 20 chain years. `schedule_total()` derives it;
+/// Total supply, locked 2026-11-09 (30 s block package), unchanged by v1.5.
+/// Paid from height 0 (schedule view) it runs out exactly at SCHEDULE_END:
+/// 3 arm years plus 23_105_376 tail blocks. `schedule_total()` derives it;
 /// `model_tests::genesis_value_matches_spec` pins the derivation.
 const TOTAL_SUPPLY: u64 = 177_291_450_000_000_000;
+const SCHEDULE_END: u32 = 26_258_976;
+
+/// Tail height for the SELF.value == blockReward terminal case (a contract
+/// case; the real box never holds exactly one reward). In the schedule view
+/// the box holds exactly one tail reward before the spend at SCHEDULE_END - 1.
+const EQ_H: u32 = SCHEDULE_END - 1;
 
 /// Genesis treasury fund box and genesis LP fund box, 100 YOLO each
 /// (decided 2026-11-12). The 200 YOLO comes out of the emission box.
@@ -61,17 +71,28 @@ const GENESIS_FUND_BOX: u64 = 100 * NANOCOIN;
 /// Genesis emission box (2026-11-12): TOTAL_SUPPLY - 2 x GENESIS_FUND_BOX.
 const GENESIS_EMISSION_BOX: u64 = 177_291_250_000_000_000;
 
-/// Real chain: last normal spend (box 2.5 YOLO, successor 1.0) and the
-/// terminal spend (box 1.0 YOLO, below the 1.5 reward).
-const REAL_LAST_NORMAL: u32 = 21_023_915;
-const REAL_TERMINAL: u32 = 21_023_916;
+/// Real chain: last normal spend (box 6.25 YOLO, successor 1.5625) and the
+/// terminal spend (box 1.5625 YOLO, below the 4.6875 reward).
+const REAL_LAST_NORMAL: u32 = 26_258_940;
+const REAL_TERMINAL: u32 = 26_258_941;
+const REAL_FINAL_BOX: u64 = 1_562_500_000;
+/// (treasury, LP, miner) of the real final box and of one tail reward.
+const REAL_FINAL_SPLIT: (u64, u64, u64) = (62_500_000, 46_875_000, 1_453_125_000);
+const TAIL_SPLIT: (u64, u64, u64) = (187_500_000, 140_625_000, 4_359_375_000);
 
-// ErgoTree of emission.es v1.3 (702 bytes), written to trees/emission.hex by
+// ErgoTree of emission.es v1.5 (653 bytes), written to trees/emission.hex by
 // 05-integration-tests/compile/gen_trees.py from the source in this crate
 // (sigma-state 6.0.7, offline) with the test emission NFT id cc..cc
 // (EMISSION_NFT_ID_PLACEHOLDER). `gen_trees.py --check` recompiles and compares.
+// v1.5 (2026-11-27): reward schedule 37.5 / 18.75 / 9.375, then 4.6875. The
+// halvings == 3, 4, 5 arms are gone, so 35 constants instead of 41: the reward
+// script prefix and suffix are constants 26 and 27, the output counts 4 and 3
+// are constants 33 and 34, the reward levels are constants 4, 6, 8 (the
+// compiler folds initialReward / 2L and / 4L) and 9-11 (minReward), and the
+// terminal LE guard (0x90) is at offset 567.
 // v1.4 (2026-11-19): split 93 / 4 / 3. Constants 19, 23, 25 and 28 changed
-// (Long 10 -> 4 and 5 -> 3, twice); same length, same template.
+// (Long 10 -> 4 and 5 -> 3, twice); same length, same template. v1.4 was
+// 702 bytes, blake2b256 91eb745f...0fe5, LE at offset 616.
 // v1.3 was 702 bytes, blake2b256 72393fc5...0b25.
 // v1.3 (2026-11 retest): the NFT id is constant 0 and SELF.tokens(0) must equal
 // (id, 1); the miner output must hold no tokens; the normal successor must hold
@@ -86,7 +107,7 @@ const REAL_TERMINAL: u32 = 21_023_916;
 // History: v1.1 was 577 bytes, blake2b256 06b9279a...9a4e, LE at offset 505;
 // the 455-byte tree 630f1337...d095 is v1.1 without the miner binding.
 // v1.2 was 638 bytes, blake2b256 56e7731d...4a11, LE at offset 552.
-// blake2b256 = 91eb745f2b44f255327a1e8720196944a34921e9e65e39bc275a406557fc0fe5
+// blake2b256 = a310eab261031b756f7a72292282666ab236de7a0ce23b8ad7712a3ada620641
 const EMISSION_TREE_HEX: &str = include_str!("../trees/emission.hex");
 
 // Treasury/LP test script: sigmaProp(HEIGHT > 0) — compiled by same node
@@ -154,12 +175,6 @@ fn block_reward(height: u32) -> u64 {
         INITIAL_REWARD / 2
     } else if halvings == 2 {
         INITIAL_REWARD / 4
-    } else if halvings == 3 {
-        INITIAL_REWARD / 8
-    } else if halvings == 4 {
-        INITIAL_REWARD / 16
-    } else if halvings == 5 {
-        INITIAL_REWARD / 32
     } else {
         MIN_REWARD
     };
@@ -173,16 +188,11 @@ fn split_reward(reward: u64) -> (u64, u64, u64) {
     (miner, treasury, lp)
 }
 
-/// Sum of every epoch's emission over MAX_HALVINGS (= 20) chain years,
-/// routed through `block_reward` so it follows the contract's switch.
-/// This is the total supply.
+/// Every reward for heights [0, SCHEDULE_END), routed through
+/// `block_reward` so it follows the contract's switch. This is the total
+/// supply (pinned in `model_tests::genesis_value_matches_spec`).
 fn schedule_total() -> u64 {
-    let mut total: u64 = 0;
-    for h in 0..MAX_HALVINGS {
-        let reward = block_reward(h * BLOCKS_PER_HALVING);
-        total += reward * BLOCKS_PER_HALVING as u64;
-    }
-    total
+    paid_before(SCHEDULE_END)
 }
 
 /// Genesis emission box value (2026-11-12): the schedule total minus the
@@ -205,7 +215,7 @@ fn paid_before(height: u32) -> u64 {
 /// Schedule view: the full schedule total (total supply) minus every reward
 /// for heights [0, height), same convention as
 /// emission_model.emission_box_value_at(height, start=total_supply()). It
-/// runs out exactly at the end of chain year 20. Not the real box: the real
+/// runs out exactly at SCHEDULE_END (26_258_976). Not the real box: the real
 /// box holds 200 YOLO less (fund boxes) and height 0 is never mined; see
 /// `real_box_value`.
 fn box_value_before(height: u32) -> u64 {
@@ -214,7 +224,7 @@ fn box_value_before(height: u32) -> u64 {
 
 /// Real-chain emission box value immediately before the spend at `height`
 /// (height >= 1): genesis box minus the rewards for heights 1 .. height-1
-/// (height 0 is never mined). Panics past the terminal spend at 21,023,916.
+/// (height 0 is never mined). Panics once more than the box has been paid.
 fn real_box_value(height: u32) -> u64 {
     (genesis_box_value() + block_reward(0))
         .checked_sub(paid_before(height))
@@ -439,17 +449,29 @@ mod model_tests {
 
     #[test]
     fn reward_at_epoch_boundaries() {
-        assert_eq!(block_reward(0), 75 * NANOCOIN);
-        assert_eq!(block_reward(BLOCKS_PER_HALVING), 37_500_000_000);
-        assert_eq!(block_reward(5 * BLOCKS_PER_HALVING), 2_343_750_000);
-        assert_eq!(block_reward(6 * BLOCKS_PER_HALVING), MIN_REWARD);
+        assert_eq!(block_reward(0), 37_500_000_000);
+        assert_eq!(block_reward(1), 37_500_000_000);
+        // Arm edges: last height of one level, first height of the next.
+        assert_eq!(block_reward(1_051_199), 37_500_000_000);
+        assert_eq!(block_reward(1_051_200), 18_750_000_000);
+        assert_eq!(block_reward(2_102_399), 18_750_000_000);
+        assert_eq!(block_reward(2_102_400), 9_375_000_000);
+        assert_eq!(block_reward(3_153_599), 9_375_000_000);
+        assert_eq!(block_reward(3_153_600), MIN_REWARD);
+        assert_eq!(BLOCKS_PER_HALVING, 1_051_200);
+        assert_eq!(TAIL_START, 3_153_600);
+        // The tail does not keep halving.
+        assert_eq!(block_reward(4 * BLOCKS_PER_HALVING), MIN_REWARD);
+        assert_eq!(block_reward(REAL_TERMINAL), MIN_REWARD);
+        assert_eq!(MIN_REWARD, INITIAL_REWARD / 8);
     }
 
     #[test]
     fn genesis_value_matches_spec() {
-        // Total supply = 6 arm years + 14 tail years, at 1_051_200 blocks/year:
-        // 1_051_200 x (75 + 37.5 + 18.75 + 9.375 + 4.6875 + 2.34375)
-        //   + 14 x 1_051_200 x 1.5 = 155_216_250 + 22_075_200 = 177_291_450 YOLO.
+        // Total supply (unchanged by v1.5), at 1_051_200 blocks/year, paid
+        // from height 0: 1_051_200 x (37.5 + 18.75 + 9.375) = 68_985_000 YOLO
+        // for the three arm years, plus 23_105_376 tail blocks x 4.6875 =
+        // 108_306_450 YOLO, = 177_291_450 YOLO, ending at 26_258_976.
         // Since 2026-11-12 the genesis emission box holds 177_291_250 YOLO and
         // the treasury and LP fund boxes hold 100 YOLO each.
         assert_eq!(schedule_total(), TOTAL_SUPPLY);
@@ -458,23 +480,22 @@ mod model_tests {
         let arm_years: u64 = (0..NUM_EXPLICIT_HALVINGS)
             .map(|e| (INITIAL_REWARD >> e) * BLOCKS_PER_HALVING as u64)
             .sum();
-        let tail_years: u64 =
-            (MAX_HALVINGS - NUM_EXPLICIT_HALVINGS) as u64 * MIN_REWARD * BLOCKS_PER_HALVING as u64;
-        assert_eq!(arm_years, 155_216_250 * NANOCOIN);
-        assert_eq!(tail_years, 22_075_200 * NANOCOIN);
-        assert_eq!(arm_years + tail_years, TOTAL_SUPPLY);
+        assert_eq!(arm_years, 68_985_000 * NANOCOIN);
+        let tail = TOTAL_SUPPLY - arm_years;
+        assert_eq!(tail, 108_306_450 * NANOCOIN);
+        assert_eq!(tail % MIN_REWARD, 0, "total supply must end on a whole tail block");
+        assert_eq!(tail / MIN_REWARD, 23_105_376);
+        assert_eq!(TAIL_START as u64 + tail / MIN_REWARD, SCHEDULE_END as u64);
+        assert_eq!(arm_years + tail, TOTAL_SUPPLY);
     }
 
     #[test]
-    fn six_arms_then_tail_and_every_split_integral() {
-        let expected: [u64; 7] = [
-            75_000_000_000,
+    fn three_arms_then_tail_and_every_split_integral() {
+        let expected: [u64; 4] = [
             37_500_000_000,
             18_750_000_000,
             9_375_000_000,
-            4_687_500_000,
-            2_343_750_000,
-            1_500_000_000, // tail
+            4_687_500_000, // tail
         ];
         for (e, want) in expected.iter().enumerate() {
             let r = block_reward(e as u32 * BLOCKS_PER_HALVING);
@@ -485,44 +506,80 @@ mod model_tests {
             // Year total integral in whole coins.
             assert_eq!(r * BLOCKS_PER_HALVING as u64 % NANOCOIN, 0, "epoch {} year total", e);
         }
-        for e in 6..(MAX_HALVINGS + 5) {
+        for e in NUM_EXPLICIT_HALVINGS..(CHAIN_YEARS + 5) {
             assert_eq!(block_reward(e * BLOCKS_PER_HALVING), MIN_REWARD, "epoch {}", e);
+            assert_eq!(block_reward((e + 1) * BLOCKS_PER_HALVING - 1), MIN_REWARD, "epoch {} end", e);
         }
+        assert_eq!(split_reward(MIN_REWARD), (TAIL_SPLIT.2, TAIL_SPLIT.0, TAIL_SPLIT.1));
     }
 
     #[test]
-    fn schedule_total_exhausts_exactly_at_end_of_year_20() {
+    fn schedule_total_exhausts_exactly_at_schedule_end() {
         // Schedule view (total supply, height 0 paid).
-        let end = MAX_HALVINGS * BLOCKS_PER_HALVING; // 21_024_000
+        let end = SCHEDULE_END;
         assert_eq!(box_value_before(end - 1), MIN_REWARD);
         assert_eq!(box_value_before(end), 0);
         // Real chain: the box holds 200 coins less (fund boxes) and height 0
-        // is never mined (75 coins unpaid), so it is 125 coins short of the
-        // schedule at `end` and runs out 84 blocks earlier.
-        assert_eq!(paid_before(end) - block_reward(0) - genesis_box_value(), 125 * NANOCOIN);
-        assert_eq!(end - REAL_TERMINAL, 84);
+        // is never mined (37.5 coins unpaid), so it is 162.5 coins short of
+        // the schedule at `end` and runs out 35 blocks earlier.
+        assert_eq!(paid_before(end) - block_reward(0) - genesis_box_value(), 162_500_000_000);
+        assert_eq!(end - REAL_TERMINAL, 35);
     }
 
     #[test]
-    fn real_box_runs_out_at_21_023_916() {
-        // 2026-11-12 genesis. Last normal spend at 21_023_915 from 2.5 coins
-        // (successor 1.0); terminal spend at 21_023_916 from 1.0 coin, below
-        // the 1.5 reward, split 0.04 / 0.03 / 0.93.
+    fn real_box_runs_out_at_26_258_941() {
+        // 2026-11-12 genesis, v1.5 schedule. Last normal spend at 26_258_940
+        // from 6.25 coins (successor 1.5625); terminal spend at 26_258_941
+        // from 1.5625 coins, below the 4.6875 reward, split
+        // 0.0625 / 0.046875 / 1.453125.
         assert_eq!(REAL_LAST_NORMAL + 1, REAL_TERMINAL);
-        assert_eq!(real_box_value(REAL_LAST_NORMAL), 2_500_000_000);
+        assert_eq!(real_box_value(REAL_LAST_NORMAL), 6_250_000_000);
         assert_eq!(block_reward(REAL_LAST_NORMAL), MIN_REWARD);
         assert!(real_box_value(REAL_LAST_NORMAL) > MIN_REWARD);
-        assert_eq!(real_box_value(REAL_TERMINAL), 1_000_000_000);
+        assert_eq!(real_box_value(REAL_TERMINAL), REAL_FINAL_BOX);
         assert!(real_box_value(REAL_TERMINAL) < block_reward(REAL_TERMINAL));
         assert_eq!(real_box_value(1), GENESIS_EMISSION_BOX);
         let v = real_box_value(REAL_TERMINAL);
+        assert_eq!(v * TREASURY_PCT % 100, 0);
+        assert_eq!(v * LP_PCT % 100, 0);
         let (t, l) = (v * TREASURY_PCT / 100, v * LP_PCT / 100);
-        assert_eq!((t, l, v - t - l), (40_000_000, 30_000_000, 930_000_000));
-        // Total paid on the real chain, heights 1 ..= 21_023_916, equals the
+        assert_eq!((t, l, v - t - l), REAL_FINAL_SPLIT);
+        // 23_105_341 normal-path tail blocks, 3_153_600 ..= 26_258_940.
+        assert_eq!(REAL_LAST_NORMAL - TAIL_START + 1, 23_105_341);
+        // Total paid on the real chain, heights 1 ..= 26_258_941, equals the
         // emission box; adding the fund boxes gives the total supply.
         let total_paid = paid_before(REAL_TERMINAL) - block_reward(0) + v;
         assert_eq!(total_paid, GENESIS_EMISSION_BOX);
         assert_eq!(total_paid + 2 * GENESIS_FUND_BOX, TOTAL_SUPPLY);
+    }
+
+    #[test]
+    fn real_chain_recipient_totals() {
+        // Heights 1 ..= 26_258_941: treasury 7_091_650, LP 5_318_737.5,
+        // miners 164_880_862.5 coins, exactly 4 / 3 / 93 % of the emission
+        // box because every share is a whole number of nanocoins.
+        let spans: [(u32, u32); 4] = [
+            (1, BLOCKS_PER_HALVING),
+            (BLOCKS_PER_HALVING, 2 * BLOCKS_PER_HALVING),
+            (2 * BLOCKS_PER_HALVING, TAIL_START),
+            (TAIL_START, REAL_TERMINAL),
+        ];
+        let (mut t, mut l, mut m) = (0u64, 0u64, 0u64);
+        for (lo, hi) in spans {
+            let (bm, bt, bl) = split_reward(block_reward(lo));
+            let n = (hi - lo) as u64;
+            t += bt * n;
+            l += bl * n;
+            m += bm * n;
+        }
+        t += REAL_FINAL_SPLIT.0;
+        l += REAL_FINAL_SPLIT.1;
+        m += REAL_FINAL_SPLIT.2;
+        assert_eq!(t, 7_091_650 * NANOCOIN);
+        assert_eq!(l, 5_318_737_500_000_000);
+        assert_eq!(m, 164_880_862_500_000_000);
+        assert_eq!(t + l + m, GENESIS_EMISSION_BOX);
+        assert_eq!((t * 100, l * 100, m * 100), (GENESIS_EMISSION_BOX * 4, GENESIS_EMISSION_BOX * 3, GENESIS_EMISSION_BOX * 93));
     }
 }
 
@@ -563,41 +620,43 @@ mod phase0_load {
     #[test]
     fn emission_tree_pins_terminal_le_fix() {
         // 2026-11-10: `insufficient` is `SELF.value <= blockReward`. With the
-        // miner binding, the F-009 share pins and the v1.3 token pins the tree
-        // is 702 bytes; byte 616 is LE (0x90) applied to ValUse(4) = SELF.value
-        // and ValUse(7) = blockReward, and the hash is the one quoted above
-        // EMISSION_TREE_HEX.
+        // miner binding, the F-009 share pins, the v1.3 token pins and the
+        // v1.5 schedule the tree is 653 bytes; byte 567 is LE (0x90) applied
+        // to ValUse(4) = SELF.value and ValUse(7) = blockReward, and the hash
+        // is the one quoted above EMISSION_TREE_HEX.
         let bytes = hex_to_bytes(EMISSION_TREE_HEX);
-        assert_eq!(bytes.len(), 702);
-        assert_eq!(bytes[616], 0x90, "terminal comparison must be LE");
-        assert_eq!(&bytes[617..621], &[0x72, 0x04, 0x72, 0x07]);
-        // ValDef 4 = SELF.value (c1 a7), ValDef 7 = blockReward (the clamp).
+        assert_eq!(bytes.len(), 653);
+        assert_eq!(bytes[567], 0x90, "terminal comparison must be LE");
+        assert_eq!(&bytes[568..572], &[0x72, 0x04, 0x72, 0x07]);
+        // ValDef 4 = SELF.value (c1 a7), ValDef 7 = blockReward (the clamp:
+        // if (computed > c10) computed else c11).
         let hex = EMISSION_TREE_HEX;
         assert!(hex.contains("d604c1a7"), "ValDef 4 must be SELF.value");
-        assert!(hex.contains("d60795917206731072067311"), "ValDef 7 must be the reward clamp");
+        assert!(hex.contains("d60795917206730a7206730b"), "ValDef 7 must be the reward clamp");
         let mut h = Blake2b256::new();
         h.update(&bytes);
         let digest: String = h.finalize().iter().map(|b| format!("{:02x}", b)).collect();
-        assert_eq!(digest, "91eb745f2b44f255327a1e8720196944a34921e9e65e39bc275a406557fc0fe5");
+        assert_eq!(digest, "a310eab261031b756f7a72292282666ab236de7a0ce23b8ad7712a3ada620641");
     }
 
     #[test]
     fn emission_tree_pins_miner_binding() {
-        // The reward script prefix and suffix are segregated constants 32
-        // and 33 of the tree (Coll[Byte], type 0x0e), in this order (30 and 31
-        // in v1.2, before the v1.3 NFT id and token pins added constants).
+        // The reward script prefix and suffix are segregated constants 26
+        // and 27 of the tree (Coll[Byte], type 0x0e), in this order (32 and 33
+        // in v1.3 / v1.4, before v1.5 removed three reward arms; 30 and 31 in
+        // v1.2).
         let tree = load_emission_tree();
         let c29 = format!("0e07{}", MINER_SCRIPT_PREFIX_HEX);
         let c30 = format!("0e0e{}", MINER_SCRIPT_SUFFIX_HEX);
         let both = format!("{}{}", c29, c30);
         assert!(EMISSION_TREE_HEX.contains(&both), "prefix/suffix constants missing");
         let consts = tree.get_constants().expect("constants");
-        assert_eq!(consts.len(), 41);
+        assert_eq!(consts.len(), 35);
         let as_bytes = |i: usize| -> Vec<u8> {
             consts[i].clone().v.try_extract_into::<Vec<u8>>().expect("Coll[Byte] constant")
         };
-        assert_eq!(as_bytes(32), hex_to_bytes(MINER_SCRIPT_PREFIX_HEX));
-        assert_eq!(as_bytes(33), hex_to_bytes(MINER_SCRIPT_SUFFIX_HEX));
+        assert_eq!(as_bytes(26), hex_to_bytes(MINER_SCRIPT_PREFIX_HEX));
+        assert_eq!(as_bytes(27), hex_to_bytes(MINER_SCRIPT_SUFFIX_HEX));
         // Root: selfIsEmission && heightIncreased && minerOutBound &&
         // (normal || terminal), with selfIsEmission = SELF.tokens(0) ==
         // (ValUse(1) = constant NFT id, 1) and minerOutBound =
@@ -607,16 +666,48 @@ mod phase0_load {
         // ValDef 3 = OUTPUTS(OUTPUTS.size - 1) (ValDef 2 = OUTPUTS.size).
         assert!(EMISSION_TREE_HEX.contains("d6017300d602b1a5d603b2a5997202730100"));
         assert!(EMISSION_TREE_HEX.contains(
-            "d1ededed93b2db6308a7731e0086027201731f91a38cc7a701eded93c27203b3b37320db650afe7321938cc7720301a393b1db630872037322ec"
+            "d1ededed93b2db6308a773180086027201731991a38cc7a701eded93c27203b3b3731adb650afe731b938cc7720301a393b1db63087203731cec"
         ));
-        // validMiner: OUTPUTS.size == c39 (4) && minerOut.value == R - t - l.
-        assert!(EMISSION_TREE_HEX.contains("ed937202732793c172039999720772137215"));
-        // validTermMiner: OUTPUTS.size == c40 (3) && value == SELF.value - t - l.
-        assert!(EMISSION_TREE_HEX.contains("ed937202732893c1720399997204720a7210"));
-        assert_eq!(consts[39].clone().v.try_extract_into::<i32>().unwrap(), 4);
-        assert_eq!(consts[40].clone().v.try_extract_into::<i32>().unwrap(), 3);
+        // validMiner: OUTPUTS.size == c33 (4) && minerOut.value == R - t - l.
+        assert!(EMISSION_TREE_HEX.contains("ed937202732193c172039999720772137215"));
+        // validTermMiner: OUTPUTS.size == c34 (3) && value == SELF.value - t - l.
+        assert!(EMISSION_TREE_HEX.contains("ed937202732293c1720399997204720a7210"));
+        assert_eq!(consts[33].clone().v.try_extract_into::<i32>().unwrap(), 4);
+        assert_eq!(consts[34].clone().v.try_extract_into::<i32>().unwrap(), 3);
         // Constant 0 is the emission NFT id.
         assert_eq!(as_bytes(0), vec![0xCCu8; 32]);
+    }
+
+    #[test]
+    fn emission_tree_pins_v15_reward_schedule() {
+        // v1.5 (2026-11-27). ValDef 5 = HEIGHT / c2 (halvings); ValDef 6 =
+        // if (halvings <= c3) c4 else if (halvings == c5) c6 else if
+        // (halvings == c7) c8 else c9: three arms and the tail, no more.
+        let hex = EMISSION_TREE_HEX;
+        assert!(hex.contains("d6059da37302"), "ValDef 5 must be HEIGHT / blocksPerHalving");
+        assert!(
+            hex.contains("d6069590720573037304959372057305730695937205730773087309"),
+            "ValDef 6 must be the three-arm reward switch"
+        );
+        let consts = load_emission_tree().get_constants().expect("constants");
+        let int = |i: usize| consts[i].clone().v.try_extract_into::<i32>().expect("Int constant");
+        let long = |i: usize| consts[i].clone().v.try_extract_into::<i64>().expect("Long constant");
+        assert_eq!(int(2), BLOCKS_PER_HALVING as i32);
+        assert_eq!((int(3), int(5), int(7)), (0, 1, 2));
+        assert_eq!(long(4), 37_500_000_000);
+        assert_eq!(long(6), 18_750_000_000);
+        assert_eq!(long(8), 9_375_000_000);
+        for i in [9, 10, 11] {
+            assert_eq!(long(i), MIN_REWARD as i64, "constant {} must be minReward", i);
+        }
+        // No reward level of the pre-v1.5 schedule survives in the tree.
+        for (i, c) in consts.iter().enumerate() {
+            if let Ok(v) = c.clone().v.try_extract_into::<i64>() {
+                for old in [75_000_000_000i64, 2_343_750_000, 1_500_000_000] {
+                    assert_ne!(v, old, "constant {} is a pre-v1.5 reward level", i);
+                }
+            }
+        }
     }
 
     #[test]
@@ -730,6 +821,30 @@ mod phase3_halving_boundary {
         let (tree, self_box, outputs, h) = normal_spend_scenario(h, val, h - 1);
         let ctx = build_context(self_box, outputs, h);
         assert_accepts(&tree, &ctx, "spend at second halving boundary should accept");
+    }
+
+    #[test]
+    fn accept_both_sides_of_every_arm_edge_reject_neighbour_reward() {
+        // v1.5 arm edges: 1_051_199 / 1_051_200, 2_102_399 / 2_102_400,
+        // 3_153_599 / 3_153_600. Real-chain spends on both sides accept;
+        // paying the reward of the other side of the edge is FALSE.
+        let edges: [(u32, u64, u64); 3] = [
+            (1_051_200, 37_500_000_000, 18_750_000_000),
+            (2_102_400, 18_750_000_000, 9_375_000_000),
+            (3_153_600, 9_375_000_000, 4_687_500_000),
+        ];
+        for (edge, before, after) in edges {
+            assert_eq!(edge % BLOCKS_PER_HALVING, 0);
+            for (h, r, other) in [(edge - 1, before, after), (edge, after, before)] {
+                assert_eq!(block_reward(h), r, "h={}", h);
+                let v = real_box_value(h);
+                let (tree, self_box, outputs, h) = normal_spend_scenario(h, v, h - 1);
+                let ctx = build_context(self_box, outputs, h);
+                assert_accepts(&tree, &ctx, &format!("arm edge spend at h={} should accept", h));
+                let (tree, ctx) = spend_paying(h, v, other);
+                assert_script_false(&tree, &ctx, &format!("h={} paying the neighbour reward {} must reject", h, other));
+            }
+        }
     }
 }
 
@@ -881,7 +996,7 @@ mod phase8_terminal_drain {
         let l_hash = proposition_hash(&lp_tree);
 
         // Self value < blockReward triggers terminal path
-        let remaining = 10 * NANOCOIN; // 10 coins, less than the 75-coin blockReward
+        let remaining = 10 * NANOCOIN; // 10 coins, less than the 37.5-coin blockReward
         let self_box = make_emission_box(&emission_tree, remaining, &t_hash, &l_hash, 0);
 
         let term_treasury = remaining * TREASURY_PCT / 100; // 0.4 coin
@@ -960,7 +1075,7 @@ mod phase9_terminal_nft_not_burned {
 }
 
 // ============================================================
-// 30 s RETUNE: SIXTH ARM, ARM-6 -> TAIL, END-OF-YEAR-20 EXHAUSTION
+// v1.5 SCHEDULE: THIRD ARM, ARM-2 -> TAIL, EXHAUSTION
 // ============================================================
 
 /// Normal-path spend at `h` that pays `reward` (which may be wrong for `h`).
@@ -1000,15 +1115,15 @@ fn terminal_spend(h: u32, remaining: u64) -> (ErgoTree, Context<'static>) {
 }
 
 #[cfg(test)]
-mod phase10_sixth_arm {
+mod phase10_third_arm {
     use super::*;
 
     #[test]
-    fn accept_spends_around_sixth_arm_boundary() {
-        let b = 5 * BLOCKS_PER_HALVING; // 5_256_000
-        assert_eq!(block_reward(b - 1), 4_687_500_000);
-        assert_eq!(block_reward(b), 2_343_750_000);
-        assert_eq!(block_reward(b + 1), 2_343_750_000);
+    fn accept_spends_around_third_arm_boundary() {
+        let b = 2 * BLOCKS_PER_HALVING; // 2_102_400
+        assert_eq!(block_reward(b - 1), 18_750_000_000);
+        assert_eq!(block_reward(b), 9_375_000_000);
+        assert_eq!(block_reward(b + 1), 9_375_000_000);
         for h in [b - 1, b, b + 1] {
             let (tree, self_box, outputs, h) = normal_spend_scenario(h, real_box_value(h), h - 1);
             let ctx = build_context(self_box, outputs, h);
@@ -1017,30 +1132,30 @@ mod phase10_sixth_arm {
     }
 
     #[test]
-    fn reject_tail_reward_at_sixth_arm_boundary() {
-        // The 20 s ".5 fix" contract dropped straight to the floor here.
-        // The retuned tree must demand the 2.34375-coin arm instead.
-        let b = 5 * BLOCKS_PER_HALVING;
+    fn reject_tail_reward_at_third_arm_boundary() {
+        // A schedule that skipped this arm would pay the tail here. The
+        // tree must demand the 9.375-coin arm instead.
+        let b = 2 * BLOCKS_PER_HALVING;
         let (tree, ctx) = spend_paying(b, real_box_value(b), MIN_REWARD);
-        assert_script_false(&tree, &ctx, "tail-floor payout at the sixth arm must reject");
+        assert_script_false(&tree, &ctx, "tail payout at the third arm must reject");
     }
 
     #[test]
-    fn reject_fifth_arm_reward_at_sixth_arm_boundary() {
-        let b = 5 * BLOCKS_PER_HALVING;
-        let (tree, ctx) = spend_paying(b, real_box_value(b), 4_687_500_000);
-        assert_script_false(&tree, &ctx, "un-halved payout at the sixth arm must reject");
+    fn reject_second_arm_reward_at_third_arm_boundary() {
+        let b = 2 * BLOCKS_PER_HALVING;
+        let (tree, ctx) = spend_paying(b, real_box_value(b), 18_750_000_000);
+        assert_script_false(&tree, &ctx, "un-halved payout at the third arm must reject");
     }
 }
 
 #[cfg(test)]
-mod phase11_arm6_to_tail {
+mod phase11_arm2_to_tail {
     use super::*;
 
     #[test]
     fn accept_spends_around_tail_boundary() {
-        let b = 6 * BLOCKS_PER_HALVING; // 6_307_200
-        assert_eq!(block_reward(b - 1), 2_343_750_000);
+        let b = TAIL_START; // 3_153_600
+        assert_eq!(block_reward(b - 1), 9_375_000_000);
         assert_eq!(block_reward(b), MIN_REWARD);
         assert_eq!(block_reward(b + 1), MIN_REWARD);
         for h in [b - 1, b, b + 1] {
@@ -1051,35 +1166,57 @@ mod phase11_arm6_to_tail {
     }
 
     #[test]
-    fn reject_sixth_arm_reward_after_tail_boundary() {
-        let b = 6 * BLOCKS_PER_HALVING;
-        let (tree, ctx) = spend_paying(b, real_box_value(b), 2_343_750_000);
-        assert_script_false(&tree, &ctx, "sixth-arm payout in the tail must reject");
+    fn reject_third_arm_reward_after_tail_boundary() {
+        let b = TAIL_START;
+        let (tree, ctx) = spend_paying(b, real_box_value(b), 9_375_000_000);
+        assert_script_false(&tree, &ctx, "third-arm payout in the tail must reject");
     }
 
     #[test]
-    fn reject_seventh_halving_below_floor() {
-        // A pure shift would give 75 / 64 = 1.171875 coins at epoch 6;
-        // the contract floors at 1.5 instead.
-        let b = 6 * BLOCKS_PER_HALVING;
-        let (tree, ctx) = spend_paying(b, real_box_value(b), INITIAL_REWARD / 64);
-        assert_script_false(&tree, &ctx, "sub-floor payout must reject");
+    fn reject_fourth_halving_below_tail() {
+        // A pure shift would give 37.5 / 16 = 2.34375 coins at epoch 4; the
+        // tail holds 4.6875 for good. Checked at the start of the tail, at
+        // the next year boundary (where nothing changes) and late in the tail.
+        for b in [TAIL_START, 4 * BLOCKS_PER_HALVING, 10 * BLOCKS_PER_HALVING] {
+            let (tree, ctx) = spend_paying(b, real_box_value(b), INITIAL_REWARD / 16);
+            assert_script_false(&tree, &ctx, &format!("sub-tail payout at h={} must reject", b));
+        }
+        // The tail reward is unchanged across the epoch-4 boundary.
+        let b = 4 * BLOCKS_PER_HALVING;
+        for h in [b - 1, b] {
+            assert_eq!(block_reward(h), MIN_REWARD);
+            let (tree, self_box, outputs, h) = normal_spend_scenario(h, real_box_value(h), h - 1);
+            let ctx = build_context(self_box, outputs, h);
+            assert_accepts(&tree, &ctx, &format!("tail spend at h={} should accept", h));
+        }
+    }
+
+    #[test]
+    fn reject_pre_v15_schedule_rewards() {
+        // The 75-coin year-1 reward and the 1.5-coin tail of the old
+        // schedule are FALSE under the v1.5 tree.
+        let (tree, ctx) = spend_paying(1, genesis_box_value(), 75 * NANOCOIN);
+        assert_script_false(&tree, &ctx, "75-coin payout at h=1 must reject");
+        for h in [TAIL_START, REAL_LAST_NORMAL] {
+            let (tree, ctx) = spend_paying(h, real_box_value(h), 1_500_000_000);
+            assert_script_false(&tree, &ctx, &format!("1.5-coin payout at h={} must reject", h));
+        }
     }
 }
 
 #[cfg(test)]
-mod phase12_year20_exhaustion {
+mod phase12_exhaustion {
     use super::*;
 
-    const END: u32 = MAX_HALVINGS * BLOCKS_PER_HALVING; // 21_024_000
+    const END: u32 = SCHEDULE_END; // 26_258_976
 
     #[test]
-    fn accept_last_two_spends_of_year_20_model_view() {
+    fn accept_last_two_spends_of_schedule_model_view() {
         // Schedule view (total supply, heights 0..END all paid): the box
         // holds 2 tail rewards before END-2 and 1 before END-1. The END-1
         // spend would leave a 0-value successor, which cannot be built as an
         // ErgoBox, so the accept is checked at END-2. Contract test: the
-        // real box is spent out at 21_023_916 (see real_chain_* below).
+        // real box is spent out at 26_258_941 (see real_chain_* below).
         assert_eq!(box_value_before(END - 2), 2 * MIN_REWARD);
         let (tree, self_box, outputs, h) =
             normal_spend_scenario(END - 2, box_value_before(END - 2), END - 3);
@@ -1088,21 +1225,21 @@ mod phase12_year20_exhaustion {
     }
 
     #[test]
-    fn accept_tail_spends_after_year_20() {
-        // Contract test: the script has no end height, so tail spends past
-        // END accept. The real box never gets here (spent out at
-        // 21_023_916); 75 coins at END is the schedule view plus the unmined
-        // height-0 reward, the real-chain value before the 2026-11-12 split.
+    fn accept_tail_spends_after_schedule_end() {
+        // Contract test: the script has no end height, so tail spends at and
+        // past END accept. The real box never gets here (spent out at
+        // 26_258_941); 37.5 coins at END is the schedule view plus the
+        // unmined height-0 reward (8 tail rewards).
         let at_end = box_value_before(END) + block_reward(0);
-        assert_eq!(at_end, 75 * NANOCOIN);
+        assert_eq!(at_end, 8 * MIN_REWARD);
         let (tree, ctx) = spend_paying(END, at_end, MIN_REWARD);
-        assert_accepts(&tree, &ctx, "first post-year-20 tail block should accept");
-        // 48 tail blocks later the box holds 3 coins; that spend leaves 1.5.
-        let h = END + 48;
-        let v = at_end - 48 * MIN_REWARD;
+        assert_accepts(&tree, &ctx, "first tail block at the schedule end should accept");
+        // 6 tail blocks later the box holds 2 rewards; that spend leaves one.
+        let h = END + 6;
+        let v = at_end - 6 * MIN_REWARD;
         assert_eq!(v, 2 * MIN_REWARD);
         let (tree, ctx) = spend_paying(h, v, MIN_REWARD);
-        assert_accepts(&tree, &ctx, "spend at END+48 should accept");
+        assert_accepts(&tree, &ctx, "spend at END+6 should accept");
     }
 
     /// Terminal coinbase: treasury, LP, then a miner output
@@ -1142,21 +1279,18 @@ mod phase12_year20_exhaustion {
         // 2026-11-10 fix, contract test at a tail height. A box holding
         // exactly one reward was unspendable with `<` (terminal rejected,
         // normal path needs a 0-value successor). With `<=` the terminal
-        // path accepts. Before the 2026-11-12 genesis split this was the
-        // real-chain terminal block (END + 49); the real box now never holds
-        // exactly one reward (real_chain_terminal_spend_at_21_023_916).
-        let h = END + 49;
-        let at_end = box_value_before(END) + block_reward(0);
-        let v = at_end - 49 * MIN_REWARD;
+        // path accepts. In the schedule view the box holds exactly one tail
+        // reward at EQ_H; the real box never holds exactly one reward
+        // (real_chain_terminal_spend_at_26_258_941).
+        let h = EQ_H;
+        let v = box_value_before(h);
         assert_eq!(v, MIN_REWARD);
         assert_eq!(block_reward(h), MIN_REWARD);
 
         let (tree, ctx, (t, l, m)) = terminal_with_miner(h, v, false);
         assert_accepts(&tree, &ctx, "terminal path must accept when value == reward");
         // Splits: treasury 4%, LP 3%, miner remainder, nothing left over.
-        assert_eq!(t, 60_000_000);
-        assert_eq!(l, 45_000_000);
-        assert_eq!(m, 1_395_000_000);
+        assert_eq!((t, l, m), TAIL_SPLIT);
         assert_eq!(t + l + m, v);
         // Equals the normal-path split of the same reward: no new extraction.
         assert_eq!((m, t, l), split_reward(MIN_REWARD));
@@ -1172,18 +1306,18 @@ mod phase12_year20_exhaustion {
 
     #[test]
     fn terminal_at_value_equals_reward_rejects_nft_kept_by_miner() {
-        let (tree, ctx, _) = terminal_with_miner(END + 49, MIN_REWARD, true);
+        let (tree, ctx, _) = terminal_with_miner(EQ_H, MIN_REWARD, true);
         assert_script_false(&tree, &ctx, "miner keeping the emission NFT must reject");
     }
 
     #[test]
     fn terminal_at_value_equals_reward_still_strict_on_splits() {
-        let h = END + 49;
+        let h = EQ_H;
         let treasury_tree = load_treasury_tree();
         let lp_tree = load_lp_tree();
         let t_hash = proposition_hash(&treasury_tree);
         let l_hash = proposition_hash(&lp_tree);
-        let (t, l, m) = (60_000_000u64, 45_000_000u64, 1_395_000_000u64);
+        let (t, l, m) = TAIL_SPLIT;
         for (dt, dl) in [(-1i64, 0i64), (1, 0), (0, -1), (0, 1)] {
             let emission_tree = load_emission_tree();
             let self_box = make_emission_box(&emission_tree, MIN_REWARD, &t_hash, &l_hash, h - 1);
@@ -1200,18 +1334,18 @@ mod phase12_year20_exhaustion {
     #[test]
     fn terminal_rejects_one_nano_above_reward() {
         // Cannot fire early: value == reward + 1 is still a normal-path box.
-        let (tree, ctx, _) = terminal_with_miner(END + 49, MIN_REWARD + 1, false);
+        let (tree, ctx, _) = terminal_with_miner(EQ_H, MIN_REWARD + 1, false);
         assert_script_false(&tree, &ctx, "terminal must reject at value == reward + 1");
-        let (tree, ctx) = terminal_spend(END + 49, MIN_REWARD + 1);
+        let (tree, ctx) = terminal_spend(EQ_H, MIN_REWARD + 1);
         assert_script_false(&tree, &ctx, "terminal must reject at value == reward + 1");
     }
 
     #[test]
     fn terminal_rejects_at_twice_reward() {
         // A tail box holding 2 rewards: the normal path pays one.
-        let (tree, ctx, _) = terminal_with_miner(END + 48, 2 * MIN_REWARD, false);
+        let (tree, ctx, _) = terminal_with_miner(EQ_H - 1, 2 * MIN_REWARD, false);
         assert_script_false(&tree, &ctx, "terminal must reject at value == 2 x reward");
-        // Same at an arm height (epoch 0, 75-coin reward).
+        // Same at an arm height (epoch 0, 37.5-coin reward).
         let (tree, ctx, _) = terminal_with_miner(2, 2 * INITIAL_REWARD, false);
         assert_script_false(&tree, &ctx, "terminal must reject at 2 x reward in epoch 0");
     }
@@ -1240,7 +1374,7 @@ mod phase12_year20_exhaustion {
         // other than the NFT on SELF (only possible from a hand-built box)
         // may be dropped (burned); it cannot go to the miner output.
         // Rewritten for v1.3: the miner-output case was an accept.
-        let h = END + 49;
+        let h = EQ_H;
         let emission_tree = load_emission_tree();
         let treasury_tree = load_treasury_tree();
         let lp_tree = load_lp_tree();
@@ -1261,7 +1395,7 @@ mod phase12_year20_exhaustion {
             creation_height: h - 1,
         };
         let self_box = ErgoBox::from_box_candidate(&candidate, TxId::zero(), 0).unwrap();
-        let (t, l, m) = (60_000_000u64, 45_000_000u64, 1_395_000_000u64);
+        let (t, l, m) = TAIL_SPLIT;
 
         // Extra token dropped.
         let outputs = vec![
@@ -1291,41 +1425,42 @@ mod phase12_year20_exhaustion {
     }
 
     #[test]
-    fn accept_terminal_after_year_20_with_sub_reward_remainder() {
+    fn accept_terminal_after_schedule_end_with_sub_reward_remainder() {
         let (tree, ctx) = terminal_spend(END + 50, MIN_REWARD - 1);
         assert_accepts(&tree, &ctx, "terminal path should accept when value < reward");
     }
 
     #[test]
-    fn real_chain_last_normal_spend_at_21_023_915() {
-        // 2026-11-12 genesis: the box spent at 21_023_915 holds 2.5 coins.
-        // The normal path pays the 1.5 reward and leaves a 1.0-coin
-        // successor; the terminal path rejects (2.5 > 1.5).
+    fn real_chain_last_normal_spend_at_26_258_940() {
+        // 2026-11-12 genesis, v1.5 schedule: the box spent at 26_258_940
+        // holds 6.25 coins. The normal path pays the 4.6875 reward and leaves
+        // a 1.5625-coin successor; the terminal path rejects (6.25 > 4.6875).
         let h = REAL_LAST_NORMAL;
         let v = real_box_value(h);
-        assert_eq!(v, 2_500_000_000);
+        assert_eq!(v, 6_250_000_000);
         assert_eq!(block_reward(h), MIN_REWARD);
         let (tree, self_box, outputs, h) = normal_spend_scenario(h, v, h - 1);
-        assert_eq!(*outputs[0].value.as_u64(), 1_000_000_000);
+        assert_eq!(*outputs[0].value.as_u64(), REAL_FINAL_BOX);
         let ctx = build_context(self_box, outputs, h);
         assert_accepts(&tree, &ctx, "real-chain last normal spend should accept");
         let (tree, ctx, _) = terminal_with_miner(h, v, false);
-        assert_script_false(&tree, &ctx, "terminal must reject at 2.5 coins (> reward)");
+        assert_script_false(&tree, &ctx, "terminal must reject at 6.25 coins (> reward)");
         let (tree, ctx) = terminal_spend(h, v);
-        assert_script_false(&tree, &ctx, "terminal must reject at 2.5 coins (> reward)");
+        assert_script_false(&tree, &ctx, "terminal must reject at 6.25 coins (> reward)");
     }
 
     #[test]
-    fn real_chain_terminal_spend_at_21_023_916() {
-        // 2026-11-12 genesis: the box spent at 21_023_916 holds 1.0 coin,
-        // less than the 1.5 reward, so only the terminal path can spend it.
+    fn real_chain_terminal_spend_at_26_258_941() {
+        // 2026-11-12 genesis, v1.5 schedule: the box spent at 26_258_941
+        // holds 1.5625 coins, less than the 4.6875 reward, so only the
+        // terminal path can spend it.
         let h = REAL_TERMINAL;
         let v = real_box_value(h);
-        assert_eq!(v, 1_000_000_000);
+        assert_eq!(v, REAL_FINAL_BOX);
         assert!(v < block_reward(h));
         let (tree, ctx, (t, l, m)) = terminal_with_miner(h, v, false);
         assert_accepts(&tree, &ctx, "real-chain terminal spend should accept");
-        assert_eq!((t, l, m), (40_000_000, 30_000_000, 930_000_000));
+        assert_eq!((t, l, m), REAL_FINAL_SPLIT);
         assert_eq!(t + l + m, v);
         for o in ctx.outputs.iter() {
             let carries = o
@@ -1336,7 +1471,7 @@ mod phase12_year20_exhaustion {
         }
         let (tree, ctx, _) = terminal_with_miner(h, v, true);
         assert_script_false(&tree, &ctx, "miner keeping the emission NFT must reject");
-        // The equality-case split (of a 1.5-coin box) must reject on the 1.0 box.
+        // The equality-case split (of a 4.6875-coin box) must reject on the 1.5625 box.
         let emission_tree = load_emission_tree();
         let treasury_tree = load_treasury_tree();
         let lp_tree = load_lp_tree();
@@ -1344,12 +1479,12 @@ mod phase12_year20_exhaustion {
         let l_hash = proposition_hash(&lp_tree);
         let self_box = make_emission_box(&emission_tree, v, &t_hash, &l_hash, h - 1);
         let outputs = vec![
-            make_output_box(&treasury_tree, 60_000_000, h),
-            make_output_box(&lp_tree, 45_000_000, h),
-            make_miner_box(1_395_000_000, h),
+            make_output_box(&treasury_tree, TAIL_SPLIT.0, h),
+            make_output_box(&lp_tree, TAIL_SPLIT.1, h),
+            make_miner_box(TAIL_SPLIT.2, h),
         ];
         let ctx = build_context(self_box, outputs, h);
-        assert_script_false(&emission_tree, &ctx, "1.5-coin split on a 1.0-coin box must reject");
+        assert_script_false(&emission_tree, &ctx, "4.6875-coin split on a 1.5625-coin box must reject");
     }
 }
 
@@ -1366,10 +1501,10 @@ mod phase12_year20_exhaustion {
 mod phase13_miner_binding {
     use super::*;
 
-    const END: u32 = MAX_HALVINGS * BLOCKS_PER_HALVING; // 21_024_000
+    const END: u32 = SCHEDULE_END; // 26_258_976
     // Tail height for the value == reward terminal case (a contract case;
-    // the real box is spent out at REAL_TERMINAL with 1.0 coin).
-    const LAST: u32 = END + 49;
+    // the real box is spent out at REAL_TERMINAL with 1.5625 coins).
+    const LAST: u32 = EQ_H;
     const KEYS: [&str; 4] = [PK_A, PK_B, PK_C, PK_POOL];
 
     /// Canonical normal spend at `h` from a box holding `v`, miner output for
@@ -1452,10 +1587,11 @@ mod phase13_miner_binding {
 
     #[test]
     fn accept_correct_miner_output_normal_all_reward_levels() {
-        // Seven reward levels, three heights inside each period, header key
-        // rotating through four keys (a pool is just another header key).
+        // Four reward levels (three arm years and two tail years), three
+        // heights inside each period, header key rotating through four keys
+        // (a pool is just another header key).
         let mut n = 0;
-        for e in 0..7u32 {
+        for e in 0..(NUM_EXPLICIT_HALVINGS + 2) {
             let base = e * BLOCKS_PER_HALVING;
             for h in [base.max(1), base + BLOCKS_PER_HALVING / 2, base + BLOCKS_PER_HALVING - 1] {
                 let pk = KEYS[n % KEYS.len()];
@@ -1467,11 +1603,11 @@ mod phase13_miner_binding {
         }
         // Tail heights late in the chain: schedule view and contract-only
         // heights past the real box's end, then the real-chain last normal
-        // spend (2.5 coins at 21_023_915).
+        // spend (6.25 coins at 26_258_940).
         for (h, v) in [
             (END - 2, 2 * MIN_REWARD),
-            (END, 75 * NANOCOIN),
-            (END + 48, 2 * MIN_REWARD),
+            (END, 8 * MIN_REWARD),
+            (END + 6, 2 * MIN_REWARD),
             (REAL_LAST_NORMAL, real_box_value(REAL_LAST_NORMAL)),
         ] {
             let (tree, s, outs, _) = normal_parts(h, v, PK_POOL);
@@ -1481,7 +1617,7 @@ mod phase13_miner_binding {
 
     #[test]
     fn accept_correct_miner_output_terminal_all_reward_levels() {
-        for e in 0..7u32 {
+        for e in 0..(NUM_EXPLICIT_HALVINGS + 2) {
             let h = e * BLOCKS_PER_HALVING + 1;
             let r = block_reward(h);
             let pk = KEYS[e as usize % KEYS.len()];
@@ -1489,20 +1625,21 @@ mod phase13_miner_binding {
             let (tree, s, outs, m) = terminal_parts(h, r, pk);
             assert_eq!(m, split_reward(r).0);
             accepts(&tree, &s, outs, h, pk, &format!("terminal value == reward e={}", e));
-            // value < reward (a multiple of 31,250,000, the gcd of the
-            // genesis box and the reward levels; 93,750,000 before 2026-11-12).
-            let v = r - 93_750_000;
+            // value < reward by one reachable unit: 1,562,500,000, the gcd of
+            // the genesis box and the v1.5 reward levels (31,250,000 before
+            // v1.5), which is also the real final box.
+            let v = r - REAL_FINAL_BOX;
             let (tree, s, outs, _) = terminal_parts(h, v, pk);
             accepts(&tree, &s, outs, h, pk, &format!("terminal value < reward e={}", e));
         }
         // value == reward at a tail height (contract case).
         let (tree, s, outs, m) = terminal_parts(LAST, MIN_REWARD, PK_C);
-        assert_eq!(m, 1_395_000_000);
+        assert_eq!(m, TAIL_SPLIT.2);
         accepts(&tree, &s, outs, LAST, PK_C, "terminal at value == reward, tail height");
-        // Real-chain terminal spend: 1.0 coin at 21_023_916.
+        // Real-chain terminal spend: 1.5625 coins at 26_258_941.
         let (tree, s, outs, m) = terminal_parts(REAL_TERMINAL, real_box_value(REAL_TERMINAL), PK_C);
-        assert_eq!(m, 930_000_000);
-        accepts(&tree, &s, outs.clone(), REAL_TERMINAL, PK_C, "real-chain terminal at 21,023,916");
+        assert_eq!(m, REAL_FINAL_SPLIT.2);
+        accepts(&tree, &s, outs.clone(), REAL_TERMINAL, PK_C, "real-chain terminal at 26,258,941");
         let mut bad = outs;
         bad[2] = make_output_box(&reward_tree(PK_A), m, REAL_TERMINAL);
         rejects(&tree, &s, bad, REAL_TERMINAL, PK_C, "real-chain terminal, miner script of another key");
@@ -1510,7 +1647,8 @@ mod phase13_miner_binding {
 
     #[test]
     fn binding_holds_at_every_halving_boundary() {
-        for e in 1..=6u32 {
+        // Every edge where the reward changes: 1_051_200, 2_102_400, 3_153_600.
+        for e in 1..=NUM_EXPLICIT_HALVINGS {
             let b = e * BLOCKS_PER_HALVING;
             for h in [b - 1, b, b + 1] {
                 let (tree, s, outs, m) = normal_parts(h, real_box_value(h), PK_B);
@@ -1763,7 +1901,7 @@ mod phase14_share_outputs_f009 {
     use super::*;
 
     // Tail height for the value == reward terminal case (contract case).
-    const LAST: u32 = MAX_HALVINGS * BLOCKS_PER_HALVING + 49;
+    const LAST: u32 = EQ_H;
 
     /// Copy of `b` with tokens, registers and creation height replaced.
     fn with(b: &ErgoBox, tokens: Vec<Token>, regs: std::collections::HashMap<NonMandatoryRegisterId, Constant>, ch: u32) -> ErgoBox {
@@ -1867,7 +2005,7 @@ mod phase15_v13_token_pins {
     use super::*;
 
     // Tail height for the value == reward terminal case (contract case).
-    const LAST: u32 = MAX_HALVINGS * BLOCKS_PER_HALVING + 49;
+    const LAST: u32 = EQ_H;
 
     fn tok(id: u8, amount: u64) -> Token {
         Token { token_id: TokenId::from(Digest32::from([id; 32])), amount: TokenAmount::try_from(amount).unwrap() }

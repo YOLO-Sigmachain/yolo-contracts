@@ -10,7 +10,7 @@ This document explains, transaction by transaction, how the five launch contract
 
 - Five contracts: `01-emission-tests/emission.es`, `02-treasury-tests/treasury_accumulation.es`, `02-treasury-tests/treasury_governance.es`, `03-lp-fund-tests/lp_accumulation.es` and `03-lp-fund-tests/lp_fund.es`.
 - Genesis holds three contract boxes, each with a one-unit NFT: the emission box (177,291,250 YOLO, the value the schedule is built for and the one in the node's devnet config), the treasury fund box and the LP fund box (at least 100 YOLO each). The genesis state also holds Ergo's no-premine box.
-- Every block up to the final reward (about 20 years) spends the emission box. The miner gets 93 parts in 100, locked for 2,880 blocks (about one day). The treasury accumulation script gets 4 and the LP accumulation script gets 3. The first blocks pay 69.75, 3.0 and 2.25 of a 75 YOLO reward.
+- Every block up to the final reward (about 25 years) spends the emission box. The miner gets 93 parts in 100, locked for 2,880 blocks (about one day). The treasury accumulation script gets 4 and the LP accumulation script gets 3. The first blocks pay 34.875, 1.5 and 1.125 of a 37.5 YOLO reward.
 - Accumulation boxes need no signature. Anyone may merge old ones. Moving them into a fund box needs two of the three signers.
 - Apart from a migration (below), money leaves the treasury only as one recorded payment at a time, payable 8,641 to 28,800 blocks after it is recorded (72 hours to 10 days).
 - Apart from a migration (below), money leaves the LP fund only to destinations on its whitelist, and only once an entry is more than 8,640 blocks (72 hours) old. Entries can never be removed while the fund stays at this contract.
@@ -367,8 +367,8 @@ All block counts at 30 second blocks.
 | Limit | Value | Set in | Time |
 |---|---|---|---|
 | Halving interval | 1,051,200 blocks | `emission.es` `blocksPerHalving` | 365 days |
-| Rewards | 75, 37.5, 18.75, 9.375, 4.6875, 2.34375, then 1.5 YOLO | `emission.es` `initialReward`, `minReward` | floor from height 6,307,200, about 6 years |
-| Last emission spend | height 21,023,916, for a 177,291,250 YOLO genesis box | node `YoloEmissionRules.scala` | about 20 years |
+| Rewards | 37.5, 18.75, 9.375, then 4.6875 YOLO | `emission.es` `initialReward`, `minReward` | floor from height 3,153,600, 3 years |
+| Last emission spend | height 26,258,941, for a 177,291,250 YOLO genesis box | node `YoloEmissionRules.scala` | about 25 years |
 | Miner output lock | 2,880 blocks | `emission.es` miner script, node `YoloEmissionTx.scala` | about 1 day |
 | Merge cooldown | more than 20,160 blocks since the box was created | accumulation `cooldownBlocks` | 7 days |
 | Merge fee | up to 0.0005 YOLO per box merged beyond the first, counting boxes of at least 0.025 YOLO | accumulation `mergeFeePerBox`, `feeEligibleMin` (v2.3) | |
@@ -392,7 +392,7 @@ All block counts at 30 second blocks.
 - **How long a round may take.** Approve and whitelist-add must reach a block within 10 blocks (about 5 minutes) of being built. Other actions have 720 blocks (about 6 hours); execute also stops at the end of its window.
 - **Forwards grow in cost faster than in size.** Each accumulation box's script reads every input of the transaction, so the cost of a forward grows roughly with the square of the number of boxes. On a test chain on 24 November 2026, at the launch settings (relay cost limit 1,000,000, block cost limit 1,500,000), a forward of 189 boxes confirmed for each fund, and one of 190 boxes was refused at cost 1,004,788. The relay limit is `maxTransactionCost` in `yolo-testnet.conf`. The tool forwards up to 50 by default (`--max-boxes`).
 - **The box count grows by 2,880 a day per fund.** Each block adds one box to each accumulation script. A keeper merge turns old boxes into one, and a merged box can be forwarded at once, because forwarding has no cooldown.
-- **Dust is skipped.** `forward` skips boxes below 0.01 YOLO by default (`--min-box`), which is below every block share: the smallest is the LP share at the 1.5 YOLO floor, 0.045 YOLO, and the final LP share is 0.03 YOLO.
+- **Dust is skipped.** `forward` skips boxes below 0.01 YOLO by default (`--min-box`), which is below every block share: the LP share at the 4.6875 YOLO floor is 0.140625 YOLO, and the final LP share, on a last box of 1.5625 YOLO, is 0.046875 YOLO.
 - **A freeze stops forwards too.** While a fund is frozen, shares pile up at its accumulation script.
 - **Do not send coins to a fund address.** A box at a fund script without the fund NFT can never be spent by the signers; only storage rent can reach it, after 1,051,200 blocks. Deposits go to the accumulation address.
 - **What cannot be undone.** An executed payment, an LP spend, and a whitelist entry. Whitelist entries can never be removed, so 64 additions is the limit while the LP fund stays at this contract. A matured entry can receive a spend at any later time, unless the fund is frozen, with two signatures.
@@ -411,7 +411,7 @@ Guards the single emission box, identified by the emission NFT at tokens(0). No 
 | R4 | `Coll[Byte]` | blake2b256 of the treasury accumulation script. Copied, never changed; written once at genesis |
 | R5 | `Coll[Byte]` | blake2b256 of the LP accumulation script. Same |
 
-Constants: `blocksPerHalving` 1,051,200; `initialReward` 75 YOLO; `minReward` 1.5 YOLO; `emissionNftId`; the miner reward script with a 2,880-block lock.
+Constants: `blocksPerHalving` 1,051,200; `initialReward` 37.5 YOLO; `minReward` 4.6875 YOLO; `emissionNftId`; the miner reward script with a 2,880-block lock.
 Paths: normal, four outputs (successor, treasury share, LP share, miner); terminal, three outputs (treasury share, LP share, miner) with the NFT burned.
 
 ### Treasury accumulation and LP accumulation: `02-treasury-tests/treasury_accumulation.es`, `03-lp-fund-tests/lp_accumulation.es`

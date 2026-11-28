@@ -21,9 +21,11 @@ import hashlib
 NANOCOIN = 1_000_000_000
 
 BLOCKS_PER_HALVING = 1_051_200          # 1 year (365 d) at 30 s blocks
-INITIAL_REWARD = 75 * NANOCOIN          # 75 coins in nanocoins
-MIN_REWARD = 1_500_000_000              # 1.5 coin floor
-MAX_HALVINGS = 20
+INITIAL_REWARD = 37_500_000_000         # 37.5 coins in nanocoins (v1.5)
+MIN_REWARD = 4_687_500_000              # 4.6875 coin tail floor (v1.5)
+CHAIN_YEARS = 25                        # loop bound for tests: the real box
+                                        # runs out in chain year 25 (not a
+                                        # contract constant)
 
 TREASURY_PCT = 4
 LP_PCT = 3
@@ -84,13 +86,12 @@ class Box:
 # ============================================================
 #
 # The contract's lookup mirrors emission.es's explicit if/else cascade:
-#   emission.es:  if/else for halvings 0..5 producing 75, 37.5, 18.75,
-#                 9.375, 4.6875, 2.34375 YOLO; halvings >= 6 returns
-#                 minReward (1.5 YOLO). The `initialReward / 32L` arm is
-#                 back at 30 s blocks (it had been removed from the 20 s
-#                 schedule by the June 2026 ".5 fix"); 2.34375 x 1,051,200
-#                 is integral, so every period total stays whole in YOLO.
-#   emission_model.py:  routes through the same NUM_EXPLICIT_HALVINGS = 6
+#   emission.es v1.5:  if/else for halvings 0..2 producing 37.5, 18.75 and
+#                 9.375 YOLO; halvings >= 3 returns minReward (4.6875 YOLO,
+#                 = initialReward / 8) until the box is empty. Before v1.5
+#                 (2026-11-27) there were six arms from 75 YOLO and a 1.5
+#                 YOLO tail.
+#   emission_model.py:  routes through the same NUM_EXPLICIT_HALVINGS = 3
 #                 switch so the shift / floor logic agrees with the
 #                 contract at every height.
 #
@@ -108,12 +109,6 @@ def block_reward_contract(height: int) -> int:
         computed = INITIAL_REWARD // 2
     elif halvings == 2:
         computed = INITIAL_REWARD // 4
-    elif halvings == 3:
-        computed = INITIAL_REWARD // 8
-    elif halvings == 4:
-        computed = INITIAL_REWARD // 16
-    elif halvings == 5:
-        computed = INITIAL_REWARD // 32
     else:
         computed = MIN_REWARD
 
@@ -156,7 +151,8 @@ def evaluate_emission_contract(
     miner_pk: Optional[bytes] = None,
 ) -> Tuple[bool, str]:
     """
-    Evaluate the emission contract v1.3 for a given spending context.
+    Evaluate the emission contract (v1.3 rules; v1.5 reward schedule) for a
+    given spending context.
 
     Matches Ergo's emissionBoxProp conventions:
       - heightIncreased required on every spend (Gap A)

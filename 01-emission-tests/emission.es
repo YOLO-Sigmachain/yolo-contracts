@@ -1,7 +1,15 @@
 {
   // ================================================================
-  // EMISSION CONTRACT v1.4
+  // EMISSION CONTRACT v1.5
   // ================================================================
+  // v1.5 (2026-11-27): reward schedule changed. 37.5 YOLO per block in
+  //   year 1, 18.75 in year 2, 9.375 in year 3, then 4.6875 per block until
+  //   the box is empty (about 25 chain years). Before: 75 halving six times
+  //   to a 1.5 tail over 20 years. Two constants and the reward arms;
+  //   total supply, the 93 / 4 / 3 split and every other rule unchanged.
+  //   Every share is an exact number of nanocoins at each of the four
+  //   reward levels and for the 1.5625 final box.
+  //   Credit: Michael, less retarded sleepy whales.
   // v1.4 (2026-11-19): reward split changed from 85 / 10 / 5 to 93 / 4 / 3
   //   (miner / treasury / LP), on both paths. Four constants; nothing
   //   else changed. Every share is an exact number of nanocoins at every
@@ -99,8 +107,8 @@
 
   // ---- Constants ----
   val blocksPerHalving: Int = 1051200     // 1 year (365 d) at 30 s blocks
-  val initialReward: Long   = 75000000000L // 75 coins in nanocoins
-  val minReward: Long        = 1500000000L  // 1.5 coins: tail emission floor
+  val initialReward: Long   = 37500000000L // 37.5 coins in nanocoins
+  val minReward: Long        = 4687500000L  // 4.6875 coins: tail emission floor
 
   // ---- Singleton NFT identity (constant, v1.3) ----
   val emissionNftId: Coll[Byte] = fromBase16("EMISSION_NFT_ID_PLACEHOLDER")
@@ -117,19 +125,12 @@
   val halvings: Int = HEIGHT / blocksPerHalving
 
   val blockReward: Long = {
-    // Six explicit arms (halvings 0..5): 75, 37.5, 18.75, 9.375, 4.6875,
-    // 2.34375 YOLO/block, then the contract floors at minReward = 1.5
-    // YOLO/block. The halvings == 5 arm is integral at 30 s blocks:
-    // initialReward / 32 = 2,343,750,000 nano, and 2.34375 x 1051200 =
-    // 2,463,750 YOLO (1051200 is divisible by 64). The 20 s schedule had
-    // dropped this arm in the June 2026 ".5 fix" because 1577880 is not
-    // divisible by 16.
+    // Three explicit arms (halvings 0..2): 37.5, 18.75, 9.375 YOLO/block,
+    // then minReward = 4.6875 YOLO/block from year 4 on. minReward equals
+    // initialReward / 8, so the tail is the next halving held for good.
     val computed: Long = if (halvings <= 0) initialReward
       else if (halvings == 1) initialReward / 2L
       else if (halvings == 2) initialReward / 4L
-      else if (halvings == 3) initialReward / 8L
-      else if (halvings == 4) initialReward / 16L
-      else if (halvings == 5) initialReward / 32L
       else minReward
 
     // Floor: never below minReward

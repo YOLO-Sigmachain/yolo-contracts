@@ -6,7 +6,7 @@ Box/OUTPUTS context and calls evaluate_emission_contract() — not just the
 reward math. Reject tests mutate exactly one field and assert rejection.
 
 Coverage targets:
-  1. Every halving boundary (H-1, H, H+1) for epochs 1..MAX_HALVINGS
+  1. Every halving boundary (H-1, H, H+1) for epochs 1..CHAIN_YEARS
   2. Terminal path entry and steady state
   3. Rounding exactness at each epoch
   4. All normal-path reject cases
@@ -28,7 +28,7 @@ from contract_sim import (
     BLOCKS_PER_HALVING,
     INITIAL_REWARD,
     MIN_REWARD,
-    MAX_HALVINGS,
+    CHAIN_YEARS,
     TREASURY_PCT,
     LP_PCT,
     MINER_PCT,
@@ -68,17 +68,33 @@ TOTAL_SUPPLY = model.total_supply()        # 177,291,450 coins (schedule total)
 GENESIS_VALUE = model.genesis_box_value()  # 177,291,250 coins (emission box, 2026-11-12)
 FUND_BOXES = model.GENESIS_TREASURY_FUND_BOX + model.GENESIS_LP_FUND_BOX  # 200 coins
 
+# v1.5 schedule (2026-11-27): 37.5, 18.75, 9.375 YOLO for chain years 1-3,
+# then 4.6875 YOLO per block until the box is empty.
+NUM_ARMS = model.NUM_EXPLICIT_HALVINGS     # 3 explicit arms (halvings 0..2)
+TAIL_START = NUM_ARMS * BLOCKS_PER_HALVING  # 3,153,600: first tail height
+# First height of each new reward level: 1,051,200, 2,102,400, 3,153,600.
+ARM_EDGES = tuple(e * BLOCKS_PER_HALVING for e in range(1, NUM_ARMS + 1))
+
+# Schedule view: the full total supply, paid from height 0, runs out exactly
+# at this height (3 arm years + 23,105,376 tail blocks).
+SCHEDULE_END = model.SCHEDULE_END_HEIGHT    # 26,258,976
+
 # Real chain (2026-11-12 genesis, height 0 never mined): the last normal
-# spend is at 21,023,915 from a 2.5-coin box (successor 1.0); the terminal
-# spend is at 21,023,916 from a 1.0-coin box, below the 1.5 reward.
-REAL_LAST_NORMAL = 21_023_915
-REAL_TERMINAL = 21_023_916
+# spend is at 26,258,940 from a 6.25-coin box (successor 1.5625); the
+# terminal spend is at 26,258,941 from a 1.5625-coin box, below the 4.6875
+# reward. 23,105,341 normal-path tail blocks (3,153,600 .. 26,258,940).
+REAL_LAST_NORMAL = 26_258_940
+REAL_TERMINAL = 26_258_941
+REAL_FINAL_BOX = 1_562_500_000              # 1.5625 coins
+REAL_FINAL_SPLIT = [62_500_000, 46_875_000, 1_453_125_000]  # treasury, LP, miner
+TAIL_SPLIT = [187_500_000, 140_625_000, 4_359_375_000]      # of one 4.6875 reward
 
 # A tail height for the SELF.value == blockReward terminal case. The real
 # box never holds exactly one reward (see REAL_TERMINAL); the case is kept
-# as a contract test because the script still accepts it. END + 49 was the
-# real-chain terminal height before the 2026-11-12 genesis split.
-EQ_H = MAX_HALVINGS * BLOCKS_PER_HALVING + 49
+# as a contract test because the script still accepts it. In the schedule
+# view (total supply, height 0 paid) the box holds exactly one tail reward
+# before the spend at SCHEDULE_END - 1.
+EQ_H = SCHEDULE_END - 1
 
 
 # ============================================================
@@ -129,7 +145,7 @@ class CrossOracleTests(unittest.TestCase):
     """
 
     def test_block_reward_agrees_at_all_boundaries(self):
-        for epoch in range(MAX_HALVINGS + 5):
+        for epoch in range(CHAIN_YEARS + 5):
             for offset in (-1, 0, 1):
                 h = epoch * BLOCKS_PER_HALVING + offset
                 if h < 0:
@@ -142,9 +158,9 @@ class CrossOracleTests(unittest.TestCase):
                 )
 
     def test_block_reward_agrees_at_sampled_heights(self):
-        # Sample every ~100k blocks across 20 epochs
+        # Sample every ~100k blocks across the whole schedule and beyond
         h = 0
-        while h < MAX_HALVINGS * BLOCKS_PER_HALVING + 5 * BLOCKS_PER_HALVING:
+        while h < (CHAIN_YEARS + 5) * BLOCKS_PER_HALVING:
             self.assertEqual(
                 block_reward_contract(h), model.block_reward(h),
                 f"Disagreement at h={h}",
@@ -153,19 +169,23 @@ class CrossOracleTests(unittest.TestCase):
 
     def test_block_reward_lookup_matches_shift_for_defined_epochs(self):
         """Contract's if/else chain must produce the same as shift-based
-        formula across the 6 explicit arms (halvings 0..5)."""
-        for epoch in range(0, 6):
+        formula across the 3 explicit arms (halvings 0..2)."""
+        for epoch in range(0, NUM_ARMS):
             h = epoch * BLOCKS_PER_HALVING
             contract_val = block_reward_contract(h)
             shift_val = INITIAL_REWARD >> epoch
             self.assertEqual(contract_val, max(shift_val, MIN_REWARD))
 
-    def test_block_reward_lookup_hits_floor_for_epoch_6_plus(self):
-        """halvings >= 6 drop to MIN_REWARD (1.5 YOLO). A pure shift would
-        give 75 / 64 = 1.171875 YOLO at epoch 6; the floor applies instead."""
-        for epoch in range(6, MAX_HALVINGS + 5):
+    def test_block_reward_lookup_hits_floor_for_epoch_3_plus(self):
+        """halvings >= 3 pay MIN_REWARD (4.6875 YOLO), which is the third
+        halving (37.5 / 8) held for good. A pure shift would keep halving
+        (2.34375 YOLO at epoch 4); the floor applies instead."""
+        self.assertEqual(MIN_REWARD, INITIAL_REWARD >> 3)
+        for epoch in range(NUM_ARMS, CHAIN_YEARS + 5):
             h = epoch * BLOCKS_PER_HALVING
             self.assertEqual(block_reward_contract(h), MIN_REWARD)
+            self.assertEqual(block_reward_contract(h + BLOCKS_PER_HALVING - 1), MIN_REWARD)
+        self.assertNotEqual(block_reward_contract(4 * BLOCKS_PER_HALVING), INITIAL_REWARD >> 4)
 
 
 # ============================================================
@@ -180,7 +200,7 @@ class RoundingTests(unittest.TestCase):
     """
 
     def test_split_sum_equals_reward_all_epochs(self):
-        for epoch in range(MAX_HALVINGS + 5):
+        for epoch in range(CHAIN_YEARS + 5):
             h = epoch * BLOCKS_PER_HALVING
             reward = block_reward_contract(h)
             miner, treasury, lp = split_contract(reward)
@@ -191,7 +211,7 @@ class RoundingTests(unittest.TestCase):
 
     def test_treasury_exactly_4_pct_floor(self):
         """treasury = reward * 4 // 100 — verify no overpay from the floor."""
-        for epoch in range(MAX_HALVINGS + 5):
+        for epoch in range(CHAIN_YEARS + 5):
             h = epoch * BLOCKS_PER_HALVING
             reward = block_reward_contract(h)
             _, treasury, _ = split_contract(reward)
@@ -199,7 +219,7 @@ class RoundingTests(unittest.TestCase):
             self.assertLessEqual(treasury * 100, reward * 4)
 
     def test_lp_exactly_3_pct_floor(self):
-        for epoch in range(MAX_HALVINGS + 5):
+        for epoch in range(CHAIN_YEARS + 5):
             h = epoch * BLOCKS_PER_HALVING
             reward = block_reward_contract(h)
             _, _, lp = split_contract(reward)
@@ -208,7 +228,7 @@ class RoundingTests(unittest.TestCase):
 
     def test_miner_residual_always_between_92_and_94_pct(self):
         """Miner absorbs the residual. Should always be close to 93%."""
-        for epoch in range(MAX_HALVINGS + 5):
+        for epoch in range(CHAIN_YEARS + 5):
             h = epoch * BLOCKS_PER_HALVING
             reward = block_reward_contract(h)
             miner, treasury, lp = split_contract(reward)
@@ -221,23 +241,19 @@ class RoundingTests(unittest.TestCase):
 
     def test_specific_rounding_at_each_epoch(self):
         """
-        At MIN_REWARD = 1.5e9 the split is exact (60M / 45M). At
-        INITIAL_REWARD = 7.5e10, same. Every arm through epoch 5 (/32 =
-        2,343,750,000) is still a multiple of 100 nanocoins, so 4% and 3%
-        divide exactly.
+        Every reward level (37.5, 18.75, 9.375 and the 4.6875 tail) is a
+        multiple of 100 nanocoins times a whole number, so 4% and 3%
+        divide exactly and the miner gets exactly 93%.
         """
         expected = [
             # (epoch, miner, treasury, lp) in nanocoins, from emission_model.py
-            (0, 69_750_000_000, 3_000_000_000, 2_250_000_000),   # 75 coins
-            (1, 34_875_000_000, 1_500_000_000, 1_125_000_000),   # 37.5 coins
-            (2, 17_437_500_000,   750_000_000,   562_500_000),   # 18.75 coins
-            (3,  8_718_750_000,   375_000_000,   281_250_000),   # 9.375 coins
+            (0, 34_875_000_000, 1_500_000_000, 1_125_000_000),   # 37.5 coins
+            (1, 17_437_500_000,   750_000_000,   562_500_000),   # 18.75 coins
+            (2,  8_718_750_000,   375_000_000,   281_250_000),   # 9.375 coins
+            (3,  4_359_375_000,   187_500_000,   140_625_000),   # 4.6875 coin tail
             (4,  4_359_375_000,   187_500_000,   140_625_000),   # 4.6875 coins
-            (5,  2_179_687_500,    93_750_000,    70_312_500),   # 2.34375 coins (6th arm)
-            (6,  1_395_000_000,    60_000_000,    45_000_000),   # 1.5 coin floor
-            (7,  1_395_000_000,    60_000_000,    45_000_000),   # 1.5 coins
-            (10, 1_395_000_000,    60_000_000,    45_000_000),   # 1.5 coins
-            (19, 1_395_000_000,    60_000_000,    45_000_000),   # 1.5 coins
+            (10, 4_359_375_000,   187_500_000,   140_625_000),   # 4.6875 coins
+            (24, 4_359_375_000,   187_500_000,   140_625_000),   # 4.6875 coins (year 25)
         ]
         for epoch, em, et, el in expected:
             h = epoch * BLOCKS_PER_HALVING
@@ -278,9 +294,10 @@ class NormalPathBoundaryTests(unittest.TestCase):
         self.assertTrue(ok, f"h={height}: unexpected reject ({why})")
 
     def test_boundaries_for_all_epochs(self):
-        # Epochs 0..19. Beyond epoch 19 the box exhausts (terminal path).
+        # Epochs 0..24 (chain years 1..25). The box runs out late in epoch 24
+        # (terminal path at 26,258,941), after the epoch-24 boundary.
         # Skip height 0 because heightIncreased requires HEIGHT > creation_height(=0).
-        for epoch in range(0, MAX_HALVINGS):
+        for epoch in range(0, CHAIN_YEARS):
             boundary = epoch * BLOCKS_PER_HALVING
             for offset in (-1, 0, 1):
                 h = boundary + offset
@@ -296,8 +313,9 @@ class NormalPathBoundaryTests(unittest.TestCase):
         """
         v1.1: genesis-box is created at height 0. First possible spend is
         height 1 (heightIncreased: 1 > 0). The reward at height 1 is still
-        the epoch-0 reward (75 coins).
+        the epoch-0 reward (37.5 coins).
         """
+        self.assertEqual(block_reward_contract(1), 37_500_000_000)
         self._spend_at(1)
 
     def test_last_block_before_first_halving(self):
@@ -307,40 +325,65 @@ class NormalPathBoundaryTests(unittest.TestCase):
         self._spend_at(BLOCKS_PER_HALVING)
 
     def test_reward_exactly_halves_between_H_minus_1_and_H(self):
-        # Halving boundaries 1..5 are the geometric halvings (75→37.5,
-        # 37.5→18.75, 18.75→9.375, 9.375→4.6875, 4.6875→2.34375). At
-        # boundary 6 the contract steps down to MIN_REWARD = 1.5 YOLO (a
-        # 36% cut, not a halving); see test_first_block_of_epoch_6_drops_to_tail.
-        for epoch in range(1, 6):
+        # Halving boundaries 1..3 are the three halvings (37.5→18.75,
+        # 18.75→9.375, 9.375→4.6875). Boundary 3 enters the tail: the tail
+        # reward is the third halving, held until the box is empty, so no
+        # boundary after it changes the reward
+        # (test_first_block_of_epoch_3_enters_tail).
+        for epoch in range(1, NUM_ARMS + 1):
             boundary = epoch * BLOCKS_PER_HALVING
             r_before = block_reward_contract(boundary - 1)
             r_at = block_reward_contract(boundary)
             self.assertEqual(r_before, r_at * 2,
                              f"Epoch {epoch}: r_before={r_before}, r_at={r_at}")
 
-    def test_first_block_of_epoch_5_is_sixth_arm(self):
-        # Boundary 5 halves 4.6875 -> 2.34375 YOLO. The 20 s schedule had
-        # collapsed straight to the floor here (June 2026 ".5 fix"); the
-        # 30 s schedule restores the arm. Pin it so a regression to the
-        # 5-arm shape is caught.
-        boundary = 5 * BLOCKS_PER_HALVING
-        r_before = block_reward_contract(boundary - 1)
-        r_at = block_reward_contract(boundary)
-        self.assertEqual(r_before, 4_687_500_000)
-        self.assertEqual(r_at, 2_343_750_000)
+    def test_arm_edges_accept_and_reject_neighbour_reward(self):
+        """Real-chain spends at both sides of every arm edge (1,051,199 /
+        1,051,200, 2,102,399 / 2,102,400, 3,153,599 / 3,153,600) accept, and
+        paying the reward of the other side of the edge rejects."""
+        expected = {
+            BLOCKS_PER_HALVING: (37_500_000_000, 18_750_000_000),
+            2 * BLOCKS_PER_HALVING: (18_750_000_000, 9_375_000_000),
+            3 * BLOCKS_PER_HALVING: (9_375_000_000, 4_687_500_000),
+        }
+        self.assertEqual(tuple(expected), ARM_EDGES)
+        self.assertEqual(ARM_EDGES, (1_051_200, 2_102_400, 3_153_600))
+        for edge, (before, after) in expected.items():
+            for h, r, other in ((edge - 1, before, after), (edge, after, before)):
+                self.assertEqual(block_reward_contract(h), r, f"h={h}")
+                v = model.real_box_value_at(h)
+                self_box, outputs = make_normal_spend(h, v)
+                ok, why = evaluate_emission_contract(self_box, outputs, h, TREASURY_HASH, LP_HASH)
+                self.assertTrue(ok and "normalPath" in why, f"h={h}: {why}")
+                ok, why = _spend_paying(h, v, other)
+                self.assertFalse(ok, f"h={h} paying {other}: {why}")
+                self.assertIn("valueCorrect", why)
 
-    def test_first_block_of_epoch_6_drops_to_tail(self):
-        # Boundary 6: 2.34375 -> 1.5 YOLO tail floor (36% cut).
-        boundary = 6 * BLOCKS_PER_HALVING
+    def test_first_block_of_epoch_2_is_third_arm(self):
+        # Boundary 2 halves 18.75 -> 9.375 YOLO. Pin it so a schedule that
+        # drops this arm (straight from 18.75 to the tail) is caught.
+        boundary = 2 * BLOCKS_PER_HALVING
         r_before = block_reward_contract(boundary - 1)
         r_at = block_reward_contract(boundary)
-        self.assertEqual(r_before, 2_343_750_000)
+        self.assertEqual(r_before, 18_750_000_000)
+        self.assertEqual(r_at, 9_375_000_000)
+
+    def test_first_block_of_epoch_3_enters_tail(self):
+        # Boundary 3: 9.375 -> 4.6875 YOLO, the tail (a 50% cut). Boundary 4
+        # and later change nothing: the tail does not keep halving.
+        boundary = 3 * BLOCKS_PER_HALVING
+        r_before = block_reward_contract(boundary - 1)
+        r_at = block_reward_contract(boundary)
+        self.assertEqual(r_before, 9_375_000_000)
         self.assertEqual(r_at, MIN_REWARD)
-        self.assertEqual(MIN_REWARD, 1_500_000_000)
-        self.assertEqual((r_before - r_at) * 100 // r_before, 36)
+        self.assertEqual(MIN_REWARD, 4_687_500_000)
+        self.assertEqual((r_before - r_at) * 100 // r_before, 50)
+        for epoch in range(NUM_ARMS + 1, CHAIN_YEARS + 1):
+            b = epoch * BLOCKS_PER_HALVING
+            self.assertEqual(block_reward_contract(b - 1), block_reward_contract(b), f"epoch {epoch}")
 
     def test_reward_stable_between_H_and_H_plus_1(self):
-        for epoch in range(1, MAX_HALVINGS):
+        for epoch in range(1, CHAIN_YEARS):
             boundary = epoch * BLOCKS_PER_HALVING
             self.assertEqual(block_reward_contract(boundary),
                              block_reward_contract(boundary + 1))
@@ -584,8 +627,8 @@ class NormalPathOverpayRejectTests(unittest.TestCase):
 class TerminalPathAcceptTests(unittest.TestCase):
     """
     Terminal path triggers when SELF.value <= blockReward (`<=` since
-    2026-11-10). At epochs 6+, blockReward = MIN_REWARD = 1.5e9. So terminal
-    path requires SELF.value <= 1.5e9.
+    2026-11-10). At epochs 3+, blockReward = MIN_REWARD = 4.6875e9. So
+    terminal path requires SELF.value <= 4.6875e9 there.
 
     v1.1: heightIncreased requires HEIGHT > SELF.creation_height. All terminal
     tests pass a height > 0 so SELF.creation_height=0 works.
@@ -845,15 +888,16 @@ class BoundsTests(unittest.TestCase):
         self.assertLess(GENESIS_VALUE, 2**63 - 1)
 
     def test_genesis_box_value_matches_spec(self):
-        """Total supply across 6 explicit arms + 14 tail-rate epochs:
+        """Total supply (unchanged by v1.5), paid from height 0:
 
-        1051200 x (75 + 37.5 + 18.75 + 9.375 + 4.6875 + 2.34375)
-        + 14 x 1.5 x 1051200 = 155,216,250 + 22,075,200 = 177,291,450 YOLO.
-        Integral because 1051200 is divisible by 64. (20 s schedule:
-        176,525,325 YOLO.) Since 2026-11-12 the genesis emission box holds
-        177,291,250 YOLO; the other 200 sit in the treasury fund box (100)
-        and the LP fund box (100)."""
+        1051200 x (37.5 + 18.75 + 9.375) = 68,985,000 YOLO for the three
+        arm years, plus 23,105,376 tail blocks x 4.6875 = 108,306,450 YOLO,
+        = 177,291,450 YOLO, ending exactly at height 26,258,976. Since
+        2026-11-12 the genesis emission box holds 177,291,250 YOLO; the
+        other 200 sit in the treasury fund box (100) and the LP fund box
+        (100)."""
         expected_total = 177_291_450_000_000_000
+        self.assertEqual(model.paid_between(0, SCHEDULE_END), expected_total)
         self.assertEqual(TOTAL_SUPPLY, expected_total)
         self.assertEqual(model.TOTAL_SUPPLY_LITERAL, expected_total)
         expected = 177_291_250_000_000_000
@@ -866,7 +910,7 @@ class BoundsTests(unittest.TestCase):
     def test_reward_monotonically_non_increasing(self):
         prev = INITIAL_REWARD + 1
         h = 0
-        while h < 25 * BLOCKS_PER_HALVING:
+        while h < (CHAIN_YEARS + 1) * BLOCKS_PER_HALVING:
             r = block_reward_contract(h)
             self.assertLessEqual(r, prev, f"reward increased at h={h}")
             prev = r
@@ -874,13 +918,13 @@ class BoundsTests(unittest.TestCase):
 
     def test_reward_never_below_min(self):
         h = 0
-        while h < 25 * BLOCKS_PER_HALVING:
+        while h < (CHAIN_YEARS + 1) * BLOCKS_PER_HALVING:
             self.assertGreaterEqual(block_reward_contract(h), MIN_REWARD)
             h += 10_000
 
 
 # ============================================================
-# 30 s RETUNE: SCHEDULE, SIXTH ARM, TAIL BOUNDARY, YEAR-20 EXHAUSTION
+# 30 s BLOCKS, v1.5 SCHEDULE: THIRD ARM, TAIL BOUNDARY, EXHAUSTION
 # ============================================================
 
 def _spend_paying(height: int, self_value: int, reward: int):
@@ -897,9 +941,10 @@ def _spend_paying(height: int, self_value: int, reward: int):
 
 
 class RetuneScheduleTests(unittest.TestCase):
-    """Locked 2026-11-09 30 s block package."""
+    """Locked 2026-11-09 30 s block package, reward schedule of emission.es
+    v1.5 (2026-11-27): 37.5 / 18.75 / 9.375 YOLO, then 4.6875 YOLO."""
 
-    END = MAX_HALVINGS * BLOCKS_PER_HALVING  # 21,024,000: end of chain year 20
+    END = SCHEDULE_END  # 26,258,976: schedule-view end (total supply, height 0 paid)
 
     def test_block_constants(self):
         self.assertEqual(model.BLOCK_TIME_SECONDS, 30)
@@ -908,64 +953,81 @@ class RetuneScheduleTests(unittest.TestCase):
         self.assertEqual(model.BLOCKS_PER_HALVING, BLOCKS_PER_HALVING)
         self.assertEqual(BLOCKS_PER_HALVING % 64, 0)
         self.assertEqual(INITIAL_REWARD, model.INITIAL_REWARD)
-        self.assertEqual(INITIAL_REWARD, 75 * NANOCOIN)
+        self.assertEqual(INITIAL_REWARD, 37_500_000_000)
         self.assertEqual(MIN_REWARD, model.MIN_REWARD)
-        self.assertEqual(MAX_HALVINGS, model.MAX_HALVINGS)
-        self.assertEqual(model.NUM_EXPLICIT_HALVINGS, 6)
+        self.assertEqual(MIN_REWARD, 4_687_500_000)
+        self.assertEqual(MIN_REWARD, INITIAL_REWARD // 8)
+        self.assertEqual(CHAIN_YEARS, model.CHAIN_YEARS)
+        self.assertEqual(model.NUM_EXPLICIT_HALVINGS, 3)
+        self.assertEqual(TAIL_START, 3_153_600)
 
-    def test_seven_reward_levels_and_integral_splits(self):
-        levels = [75_000_000_000, 37_500_000_000, 18_750_000_000, 9_375_000_000,
-                  4_687_500_000, 2_343_750_000, 1_500_000_000]
+    def test_four_reward_levels_and_integral_splits(self):
+        levels = [37_500_000_000, 18_750_000_000, 9_375_000_000, 4_687_500_000]
         seen = sorted({block_reward_contract(e * BLOCKS_PER_HALVING)
-                       for e in range(MAX_HALVINGS + 5)}, reverse=True)
+                       for e in range(CHAIN_YEARS + 5)}, reverse=True)
         self.assertEqual(seen, levels)
         for r in levels:
             self.assertEqual(r * TREASURY_PCT % 100, 0, f"treasury split inexact for {r}")
             self.assertEqual(r * LP_PCT % 100, 0, f"LP split inexact for {r}")
             self.assertEqual(r * BLOCKS_PER_HALVING % NANOCOIN, 0, f"year total not whole for {r}")
 
-    def test_total_supply_is_six_arm_years_plus_fourteen_tail_years(self):
-        """The schedule total is the total supply; the emission box plus the
-        two 100-coin fund boxes add up to it (2026-11-12)."""
-        arm_years = sum((INITIAL_REWARD >> e) * BLOCKS_PER_HALVING for e in range(6))
-        tail_years = (MAX_HALVINGS - 6) * MIN_REWARD * BLOCKS_PER_HALVING
-        self.assertEqual(arm_years, 155_216_250 * NANOCOIN)
-        self.assertEqual(tail_years, 22_075_200 * NANOCOIN)
-        self.assertEqual(arm_years + tail_years, TOTAL_SUPPLY)
-        self.assertEqual(GENESIS_VALUE + 200 * NANOCOIN, arm_years + tail_years)
+    def test_total_supply_is_three_arm_years_plus_whole_tail_blocks(self):
+        """The schedule total is the total supply: three arm years and then
+        a whole number of tail blocks, no remainder. The emission box plus
+        the two 100-coin fund boxes add up to it (2026-11-12)."""
+        arm_years = sum((INITIAL_REWARD >> e) * BLOCKS_PER_HALVING for e in range(NUM_ARMS))
+        self.assertEqual(arm_years, 68_985_000 * NANOCOIN)
+        tail = TOTAL_SUPPLY - arm_years
+        self.assertEqual(tail, 108_306_450 * NANOCOIN)
+        self.assertEqual(tail % MIN_REWARD, 0)
+        self.assertEqual(tail // MIN_REWARD, 23_105_376)
+        self.assertEqual(TAIL_START + tail // MIN_REWARD, self.END)
+        self.assertEqual(GENESIS_VALUE + 200 * NANOCOIN, arm_years + tail)
 
-    def test_sixth_arm_boundary_spends_accept(self):
-        b = 5 * BLOCKS_PER_HALVING
+    def test_third_arm_boundary_spends_accept(self):
+        b = 2 * BLOCKS_PER_HALVING
         for h in (b - 1, b, b + 1):
             self_box, outputs = make_normal_spend(h, model.emission_box_value_at(h))
             ok, why = evaluate_emission_contract(self_box, outputs, h, TREASURY_HASH, LP_HASH)
             self.assertTrue(ok, f"h={h}: {why}")
 
-    def test_sixth_arm_rejects_tail_floor_payout(self):
-        b = 5 * BLOCKS_PER_HALVING
+    def test_third_arm_rejects_tail_floor_payout(self):
+        b = 2 * BLOCKS_PER_HALVING
         ok, why = _spend_paying(b, model.emission_box_value_at(b), MIN_REWARD)
         self.assertFalse(ok, why)
         self.assertIn("validTreasury", why)
 
     def test_tail_boundary_spends_accept(self):
-        b = 6 * BLOCKS_PER_HALVING
+        b = TAIL_START
         for h in (b - 1, b, b + 1):
             self_box, outputs = make_normal_spend(h, model.emission_box_value_at(h))
             ok, why = evaluate_emission_contract(self_box, outputs, h, TREASURY_HASH, LP_HASH)
             self.assertTrue(ok, f"h={h}: {why}")
 
-    def test_tail_rejects_sixth_arm_payout(self):
-        b = 6 * BLOCKS_PER_HALVING
-        ok, why = _spend_paying(b, model.emission_box_value_at(b), 2_343_750_000)
+    def test_tail_rejects_third_arm_payout(self):
+        b = TAIL_START
+        ok, why = _spend_paying(b, model.emission_box_value_at(b), 9_375_000_000)
         self.assertFalse(ok, why)
 
-    def test_schedule_total_exhausts_at_end_of_year_20(self):
+    def test_tail_rejects_further_halving_and_old_schedule_rewards(self):
+        """The tail does not keep halving (2.34375 YOLO rejects), and no
+        reward of the pre-v1.5 schedule (75 in year 1, 1.5 in the tail)
+        is accepted."""
+        for h in (TAIL_START, 4 * BLOCKS_PER_HALVING, 10 * BLOCKS_PER_HALVING, REAL_LAST_NORMAL):
+            v = model.real_box_value_at(h)
+            for wrong in (INITIAL_REWARD >> 4, 1_500_000_000):
+                ok, why = _spend_paying(h, v, wrong)
+                self.assertFalse(ok, f"h={h} paying {wrong}: {why}")
+        ok, why = _spend_paying(1, GENESIS_VALUE, 75 * NANOCOIN)
+        self.assertFalse(ok, why)
+
+    def test_schedule_total_exhausts_at_schedule_end(self):
         """Schedule view: a box holding the full total supply, with height 0
-        paid, runs out exactly at the end of chain year 20. The real box
-        holds 200 coins less and height 0 is never mined, so it runs out at
-        21,023,916 instead (test_real_chain_box_runs_out_before_end_of_year_20)."""
+        paid, runs out exactly at 26,258,976. The real box holds 200 coins
+        less and height 0 is never mined, so it runs out at 26,258,941
+        instead (test_real_chain_box_runs_out_before_schedule_end)."""
         end = self.END
-        self.assertEqual(end, 21_024_000)
+        self.assertEqual(end, 26_258_976)
         self.assertEqual(model.final_emission_height(TOTAL_SUPPLY), end)
         self.assertEqual(model.emission_box_value_at(end - 1, TOTAL_SUPPLY), MIN_REWARD)
         self.assertEqual(model.emission_box_value_at(end, TOTAL_SUPPLY), 0)
@@ -977,20 +1039,21 @@ class RetuneScheduleTests(unittest.TestCase):
         ok, why = evaluate_emission_contract(self_box, outputs, end - 1, TREASURY_HASH, LP_HASH)
         self.assertTrue(ok, why)
 
-    def test_real_chain_box_runs_out_before_end_of_year_20(self):
+    def test_real_chain_box_runs_out_before_schedule_end(self):
         """2026-11-12 genesis: the real box holds the total supply minus
-        200 coins, and height 0 is never mined (75 coins unpaid). Net, it is
-        125 coins short of the year-20 schedule, so it runs out 84 blocks
-        before the end of year 20 and never reaches value == reward.
+        200 coins, and height 0 is never mined (37.5 coins unpaid). Net, it
+        is 162.5 coins short of the schedule view, so it runs out 35 blocks
+        before 26,258,976 and never reaches value == reward.
 
-        Walk the last 50 normal spends (box 76 coins at 21,023,866 down to
-        2.5 at 21,023,915, successor 1.0), then the terminal spend at
-        21,023,916 from a 1.0-coin box, split 4% / 3% / remainder."""
-        self.assertEqual(model.real_box_value_at(self.END), -125 * NANOCOIN)
-        self.assertEqual(self.END - REAL_TERMINAL, 84)
+        Walk the last 50 normal spends (box 235.9375 coins at 26,258,891
+        down to 6.25 at 26,258,940, successor 1.5625), then the terminal
+        spend at 26,258,941 from a 1.5625-coin box, split 4% / 3% /
+        remainder."""
+        self.assertEqual(model.real_box_value_at(self.END), -162_500_000_000)
+        self.assertEqual(self.END - REAL_TERMINAL, 35)
         h = REAL_TERMINAL - 50
         value = model.real_box_value_at(h)
-        self.assertEqual(value, 76 * NANOCOIN)
+        self.assertEqual(value, 235_937_500_000)
         normal_blocks = 0
         while value > block_reward_contract(h):
             self.assertEqual(value, model.real_box_value_at(h))
@@ -1002,13 +1065,56 @@ class RetuneScheduleTests(unittest.TestCase):
             normal_blocks += 1
         self.assertEqual(normal_blocks, 50)
         self.assertEqual(h, REAL_TERMINAL)
-        self.assertEqual(value, 1 * NANOCOIN)
+        self.assertEqual(value, REAL_FINAL_BOX)
         self.assertLess(value, block_reward_contract(h))
         self_box, outputs = make_terminal_spend(value, height=h)
         ok, why = evaluate_emission_contract(self_box, outputs, h, TREASURY_HASH, LP_HASH)
         self.assertTrue(ok, why)
         self.assertIn("terminalPath", why)
-        self.assertEqual([o.value for o in outputs], [40_000_000, 30_000_000, 930_000_000])
+        self.assertEqual([o.value for o in outputs], REAL_FINAL_SPLIT)
+
+    def test_real_chain_arm_and_tail_block_counts(self):
+        """Heights 1 .. 1,051,199 pay 37.5 (1,051,199 blocks, height 0 is
+        never mined), the next two years 1,051,200 blocks each, then
+        23,105,341 normal-path tail blocks of 4.6875 (3,153,600 ..
+        26,258,940) and one terminal block of 1.5625 at 26,258,941."""
+        counts = [(1, BLOCKS_PER_HALVING - 1, 1_051_199),
+                  (BLOCKS_PER_HALVING, 2 * BLOCKS_PER_HALVING - 1, 1_051_200),
+                  (2 * BLOCKS_PER_HALVING, TAIL_START - 1, 1_051_200),
+                  (TAIL_START, REAL_LAST_NORMAL, 23_105_341)]
+        paid = 0
+        for lo, hi, n in counts:
+            self.assertEqual(hi - lo + 1, n)
+            self.assertEqual(block_reward_contract(lo), block_reward_contract(hi))
+            paid += block_reward_contract(lo) * n
+        self.assertEqual(paid, model.paid_between(1, REAL_TERMINAL))
+        self.assertEqual(GENESIS_VALUE - paid, REAL_FINAL_BOX)
+        self.assertEqual(model.real_terminal_height(), REAL_TERMINAL)
+
+    def test_real_chain_recipient_totals(self):
+        """Over the whole real-chain emission (heights 1 .. 26,258,941) the
+        treasury receives 7,091,650, the LP fund 5,318,737.5 and miners
+        164,880,862.5 coins: exactly 4% / 3% / 93% of the 177,291,250-coin
+        emission box, because every share at every reward level and in the
+        final box is a whole number of nanocoins."""
+        t = l = m = 0
+        for lo, hi in ((1, BLOCKS_PER_HALVING), (BLOCKS_PER_HALVING, 2 * BLOCKS_PER_HALVING),
+                       (2 * BLOCKS_PER_HALVING, TAIL_START), (TAIL_START, REAL_TERMINAL)):
+            r = block_reward_contract(lo)
+            self.assertEqual(r * TREASURY_PCT % 100, 0)
+            self.assertEqual(r * LP_PCT % 100, 0)
+            bm, bt, bl = split_contract(r)
+            t, l, m = t + bt * (hi - lo), l + bl * (hi - lo), m + bm * (hi - lo)
+        self.assertEqual(REAL_FINAL_BOX * TREASURY_PCT % 100, 0)
+        self.assertEqual(REAL_FINAL_BOX * LP_PCT % 100, 0)
+        ft, fl = REAL_FINAL_BOX * TREASURY_PCT // 100, REAL_FINAL_BOX * LP_PCT // 100
+        t, l, m = t + ft, l + fl, m + REAL_FINAL_BOX - ft - fl
+        self.assertEqual(t, 7_091_650 * NANOCOIN)
+        self.assertEqual(l, 5_318_737_500_000_000)
+        self.assertEqual(m, 164_880_862_500_000_000)
+        self.assertEqual(t + l + m, GENESIS_VALUE)
+        self.assertEqual((t * 100, l * 100, m * 100),
+                         (GENESIS_VALUE * 4, GENESIS_VALUE * 3, GENESIS_VALUE * 93))
 
 
 # ============================================================
@@ -1031,19 +1137,21 @@ def _consensus_min_value_ok(outputs: List[Box]) -> bool:
 
 class TerminalLeFixTests(unittest.TestCase):
     """The `<=` guard. Cases at SELF.value == blockReward are contract tests
-    at the tail height EQ_H; the real-chain terminal spend (box 1.0 coin,
-    below the reward) is tested at REAL_TERMINAL."""
-    END = MAX_HALVINGS * BLOCKS_PER_HALVING   # 21,024,000
+    at the tail height EQ_H; the real-chain terminal spend (box 1.5625
+    coins, below the reward) is tested at REAL_TERMINAL."""
+    END = SCHEDULE_END                        # 26,258,976
     EQ_H = EQ_H                               # tail height, value == reward case
 
     def test_terminal_accepts_at_value_equals_reward(self):
         h = self.EQ_H
         self.assertEqual(block_reward_contract(h), MIN_REWARD)
+        # Schedule view: the box holds exactly one tail reward at EQ_H.
+        self.assertEqual(model.emission_box_value_at(h, TOTAL_SUPPLY), MIN_REWARD)
         self_box, outputs = _terminal_tx(h, MIN_REWARD)
         ok, why = evaluate_emission_contract(self_box, outputs, h, TREASURY_HASH, LP_HASH)
         self.assertTrue(ok, why)
         self.assertIn("terminalPath", why)
-        self.assertEqual([o.value for o in outputs], [60_000_000, 45_000_000, 1_395_000_000])
+        self.assertEqual([o.value for o in outputs], TAIL_SPLIT)
         self.assertEqual(sum(o.value for o in outputs), MIN_REWARD)
         self.assertTrue(_consensus_min_value_ok(outputs))
         for o in outputs:
@@ -1057,7 +1165,7 @@ class TerminalLeFixTests(unittest.TestCase):
         self.assertIn("insufficient", why)
 
     def test_terminal_rejects_at_twice_reward(self):
-        for h, r in ((self.END + 48, MIN_REWARD), (2, INITIAL_REWARD)):
+        for h, r in ((self.EQ_H - 1, MIN_REWARD), (2, INITIAL_REWARD)):
             self.assertEqual(block_reward_contract(h), r)
             self_box, outputs = _terminal_tx(h, 2 * r)
             ok, why = evaluate_emission_contract(self_box, outputs, h, TREASURY_HASH, LP_HASH)
@@ -1106,35 +1214,38 @@ class TerminalLeFixTests(unittest.TestCase):
             self.assertEqual([o.value for o in outputs], [treasury, lp, miner], f"epoch {e}")
 
     def test_every_reachable_terminal_value_splits_exactly(self):
-        """Every box value the chain can reach is a multiple of 31,250,000
-        nano (the gcd of the 177,291,250-coin genesis value and all seven
-        reward levels; it was 93,750,000 for the 177,291,450-coin box before
-        2026-11-12), and 4% and 3% of that unit are whole, so any terminal
-        remainder splits with no rounding."""
+        """Every box value the chain can reach is a multiple of 1,562,500,000
+        nano (1.5625 coins: the gcd of the 177,291,250-coin genesis value and
+        all four v1.5 reward levels; it was 31,250,000 under the pre-v1.5
+        schedule), and 4% and 3% of that unit are whole, so any terminal
+        remainder splits with no rounding. The real final box is exactly one
+        unit."""
         from math import gcd
-        levels = {block_reward_contract(e * BLOCKS_PER_HALVING) for e in range(MAX_HALVINGS + 5)}
+        levels = {block_reward_contract(e * BLOCKS_PER_HALVING) for e in range(CHAIN_YEARS + 5)}
+        self.assertEqual(len(levels), 4)
         g = GENESIS_VALUE
         for r in levels:
             g = gcd(g, r)
-        self.assertEqual(g, 31_250_000)
+        self.assertEqual(g, 1_562_500_000)
+        self.assertEqual(g, REAL_FINAL_BOX)
         self.assertEqual(g * TREASURY_PCT % 100, 0)
         self.assertEqual(g * LP_PCT % 100, 0)
 
     def test_full_real_chain_walk_to_exhaustion(self):
-        """Walk the real chain from 21,023,800 (200 blocks before the end of
-        year 20) to exhaustion, choosing the only consensus-valid spend each
-        block (normal while the successor clears MIN_BOX_VALUE, else
-        terminal). Ends with the box fully spent, and total paid since
+        """Walk the real chain from 26,258,776 (200 blocks before the
+        schedule-view end) to exhaustion, choosing the only consensus-valid
+        spend each block (normal while the successor clears MIN_BOX_VALUE,
+        else terminal). Ends with the box fully spent, and total paid since
         height 1 equals the genesis box value (177,291,250 coins); adding the
         two 100-coin fund boxes gives the total supply."""
         start = self.END - 200
         # Paid on the real chain over heights 1 .. start-1 (height 0 unpaid),
         # summed per epoch from the contract's own reward function.
         paid_before = (sum(block_reward_contract(e * BLOCKS_PER_HALVING) * BLOCKS_PER_HALVING
-                           for e in range(MAX_HALVINGS)) - block_reward_contract(0)
-                       - (self.END - start) * MIN_REWARD)
+                           for e in range(NUM_ARMS)) - block_reward_contract(0)
+                       + (start - TAIL_START) * MIN_REWARD)
         value = GENESIS_VALUE - paid_before
-        self.assertEqual(value, 175 * NANOCOIN)
+        self.assertEqual(value, 775 * NANOCOIN)
         self.assertEqual(value, model.real_box_value_at(start))
         h, paid_walk, normal_blocks, terminal_height = start, 0, 0, None
         emission_box_alive = True
@@ -1166,31 +1277,32 @@ class TerminalLeFixTests(unittest.TestCase):
             h += 1
             if h > self.END + 1000:
                 self.fail("walk did not terminate")
-        self.assertEqual(normal_blocks, 116)
-        self.assertEqual(last_normal, (REAL_LAST_NORMAL, 2_500_000_000, 1_000_000_000))
+        self.assertEqual(normal_blocks, 165)
+        self.assertEqual(last_normal, (REAL_LAST_NORMAL, 6_250_000_000, REAL_FINAL_BOX))
         self.assertEqual(terminal_height, REAL_TERMINAL)
-        self.assertEqual(terminal_split, [40_000_000, 30_000_000, 930_000_000])
+        self.assertEqual(terminal_split, REAL_FINAL_SPLIT)
         self.assertEqual(value, 0)
-        self.assertEqual(paid_walk, 175 * NANOCOIN)
+        self.assertEqual(paid_walk, 775 * NANOCOIN)
         self.assertEqual(paid_before + paid_walk, GENESIS_VALUE)
         self.assertEqual(paid_before + paid_walk + FUND_BOXES, TOTAL_SUPPLY)
 
     def test_real_chain_last_normal_and_terminal_spend(self):
-        """2026-11-12 genesis. Height 21,023,915: the box holds 2.5 coins,
-        the normal path pays the 1.5 reward and leaves a 1.0-coin successor;
-        the terminal path rejects (2.5 > 1.5). Height 21,023,916: the box
-        holds 1.0 coin, below the reward, so only the terminal path can
-        spend it: treasury 0.04, LP 0.03, miner 0.93, NFT burned."""
+        """2026-11-12 genesis, v1.5 schedule. Height 26,258,940: the box holds
+        6.25 coins, the normal path pays the 4.6875 reward and leaves a
+        1.5625-coin successor; the terminal path rejects (6.25 > 4.6875).
+        Height 26,258,941: the box holds 1.5625 coins, below the reward, so
+        only the terminal path can spend it: treasury 0.0625, LP 0.046875,
+        miner 1.453125, NFT burned."""
         self.assertEqual(model.real_terminal_height(), REAL_TERMINAL)
         self.assertEqual(REAL_LAST_NORMAL + 1, REAL_TERMINAL)
         h = REAL_LAST_NORMAL
         v = model.real_box_value_at(h)
-        self.assertEqual(v, 2_500_000_000)
+        self.assertEqual(v, 6_250_000_000)
         self.assertEqual(block_reward_contract(h), MIN_REWARD)
         self_box, outputs = make_normal_spend(h, v)
         ok, why = evaluate_emission_contract(self_box, outputs, h, TREASURY_HASH, LP_HASH)
         self.assertTrue(ok and "normalPath" in why, why)
-        self.assertEqual(outputs[0].value, 1_000_000_000)
+        self.assertEqual(outputs[0].value, REAL_FINAL_BOX)
         self.assertTrue(_consensus_min_value_ok(outputs))
         t_self, t_out = _terminal_tx(h, v)
         ok, why = evaluate_emission_contract(t_self, t_out, h, TREASURY_HASH, LP_HASH)
@@ -1199,19 +1311,19 @@ class TerminalLeFixTests(unittest.TestCase):
 
         h = REAL_TERMINAL
         v = model.real_box_value_at(h)
-        self.assertEqual(v, 1_000_000_000)
+        self.assertEqual(v, REAL_FINAL_BOX)
         self.assertLess(v, block_reward_contract(h))
         self_box, outputs = _terminal_tx(h, v)
         ok, why = evaluate_emission_contract(self_box, outputs, h, TREASURY_HASH, LP_HASH)
         self.assertTrue(ok and "terminalPath" in why, why)
-        self.assertEqual([o.value for o in outputs], [40_000_000, 30_000_000, 930_000_000])
+        self.assertEqual([o.value for o in outputs], REAL_FINAL_SPLIT)
         self.assertEqual(sum(o.value for o in outputs), v)
         self.assertTrue(_consensus_min_value_ok(outputs))
         for o in outputs:
             self.assertFalse(any(t.token_id == EMISSION_NFT_ID for t in o.tokens))
-        # The old equality-case split (1.5-coin box) must reject on the 1.0 box.
+        # The equality-case split (of a 4.6875-coin box) must reject on the 1.5625 box.
         self_box, outputs = _terminal_tx(h, v)
-        outputs[0].value, outputs[1].value, outputs[2].value = 60_000_000, 45_000_000, 1_395_000_000
+        outputs[0].value, outputs[1].value, outputs[2].value = TAIL_SPLIT
         ok, why = evaluate_emission_contract(self_box, outputs, h, TREASURY_HASH, LP_HASH)
         self.assertFalse(ok, why)
 
@@ -1247,7 +1359,7 @@ class MinerBindingTests(unittest.TestCase):
     created at HEIGHT, holding exactly the miner share; 4 outputs on the
     normal path, 3 on the terminal path. Each reject has an accepting twin."""
 
-    END = MAX_HALVINGS * BLOCKS_PER_HALVING
+    END = SCHEDULE_END
     EQ_H = EQ_H  # tail height for the value == reward terminal case
     KEYS = (PK_A, PK_B, PK_C, PK_POOL)
 
@@ -1258,7 +1370,7 @@ class MinerBindingTests(unittest.TestCase):
         """(name, self_box, outputs, height, miner share, miner index) for a
         normal spend at h = 1000, a terminal spend at value == reward (tail
         height EQ_H, a contract case) and the real-chain terminal spend
-        (1.0-coin box at 21,023,916)."""
+        (1.5625-coin box at 26,258,941)."""
         h = 1000
         n_self, n_out = make_normal_spend(h, model.real_box_value_at(h))
         t_self, t_out = make_terminal_spend(MIN_REWARD, height=self.EQ_H)
@@ -1298,8 +1410,9 @@ class MinerBindingTests(unittest.TestCase):
         self.assertEqual(bytes([0x80 | (z & 0x7F), z >> 7]), MINER_SCRIPT_PREFIX_720[3:5])
 
     def test_accept_all_reward_levels_both_paths(self):
+        # Three arm years and two tail years (all four reward levels).
         n = 0
-        for e in range(7):
+        for e in range(NUM_ARMS + 2):
             base = e * BLOCKS_PER_HALVING
             for h in (max(base, 1), base + BLOCKS_PER_HALVING // 2, base + BLOCKS_PER_HALVING - 1):
                 pk = self.KEYS[n % 4]
@@ -1310,13 +1423,15 @@ class MinerBindingTests(unittest.TestCase):
                 self.assertTrue(ok, f"normal e={e} h={h}: {why}")
             h = base + 1
             r = block_reward_contract(h)
-            for v in (r, r - 93_750_000):
+            # value == reward, and value one reachable unit (1.5625 coins) below it
+            for v in (r, r - REAL_FINAL_BOX):
                 self_box, outputs = make_terminal_spend(v, height=h)
                 ok, why = self._eval(self_box, outputs, h)
                 self.assertTrue(ok and "terminalPath" in why, f"terminal e={e} v={v}: {why}")
 
     def test_binding_holds_at_every_halving_boundary(self):
-        for e in range(1, 7):
+        # Every edge where the reward changes: 1,051,200, 2,102,400, 3,153,600.
+        for e in range(1, NUM_ARMS + 1):
             b = e * BLOCKS_PER_HALVING
             for h in (b - 1, b, b + 1):
                 self_box, outputs = make_normal_spend(h, model.emission_box_value_at(h))

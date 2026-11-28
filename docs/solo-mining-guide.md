@@ -147,7 +147,7 @@ If the miner is on another machine, allow that machine through the firewall of t
 - The node wallet shows the rewards. A mined reward cannot be spent for 2,880 blocks (about one day).
 - `curl http://127.0.0.1:9153/mining/rewardAddress` shows `coinbaseRewardAddress`, the address block rewards are paid to. `rewardAddress` is the 720-block address used for fees.
 
-Each block pays the miner 93% of the block reward. The other 7% goes to the treasury (4%) and liquidity fund (3%) inside the same transaction; the node builds this for you. In the first year the block reward is 75 YOLO, so the miner's part is 69.75 YOLO per block.
+Each block pays the miner 93% of the block reward. The other 7% goes to the treasury (4%) and liquidity fund (3%) inside the same transaction; the node builds this for you. In the first year the block reward is 37.5 YOLO, so the miner's part is 34.875 YOLO per block.
 
 ## What to expect
 

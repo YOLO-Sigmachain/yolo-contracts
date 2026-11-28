@@ -67,7 +67,7 @@ Our design has an equivalent bypass via the terminal path.
 
 Ergo's reward formula is a monotonic linear decrease; it bottoms at 0 and the `lastCoins` bypass catches exhaustion. Our lookup-table formula has a floor clamp that's technically dead code for branches 0–5 but catches the `else` fallthrough.
 
-Removing our clamp would make halvings 6+ return 0 if we also changed the `else` branch — but the `else` already returns `minReward` explicitly, so the clamp is a no-op. Keeping it is defensive against future edits that might change the `else` branch.
+Removing our clamp would make halvings 3+ return 0 if we also changed the `else` branch — but the `else` already returns `minReward` explicitly, so the clamp is a no-op. Keeping it is defensive against future edits that might change the `else` branch.
 
 **Action: INVESTIGATE → NO CHANGE. Different reward formula means Ergo's practice doesn't translate. The clamp is cheap defense-in-depth.**
 

@@ -14,8 +14,8 @@ This repository holds the five contracts that exist from the first block, their 
 |---|---|
 | Proof-of-work | Autolykos v2 |
 | Block time | 30 seconds |
-| Block reward | 75 YOLO for the first 1,051,200 blocks (one year), then halved each year for five more years: 37.5, 18.75, 9.375, 4.6875, 2.34375. From block 6,307,200 it is 1.5 YOLO per block |
-| Last emission payout | Height 21,023,916. After that, miners are paid by transaction fees and storage rent |
+| Block reward | 37.5 YOLO for the first 1,051,200 blocks (one year), 18.75 in year 2, 9.375 in year 3. From block 3,153,600 it is 4.6875 YOLO per block |
+| Last emission payout | Height 26,258,941, about 25 years. After that, miners are paid by transaction fees and storage rent |
 | Total supply | 177,291,451 YOLO. The genesis emission box holds 177,291,250. The treasury and liquidity fund boxes hold 100 each. The no-premine proof box holds 1, which no one can spend |
 | Reward split | 93% miner, 4% treasury, 3% liquidity fund, enforced by the emission contract |
 | Miner reward lock | 2,880 blocks, about one day |

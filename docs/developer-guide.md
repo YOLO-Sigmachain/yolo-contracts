@@ -98,8 +98,8 @@ Same routes as Ergo v6.0.8. Some return different or extra fields:
 
 - 1 YOLO = 1,000,000,000 nanoYOLO, the same nine decimals as ERG.
 - Total supply on the current devnet settings is 177,291,451 YOLO: 177,291,250 in the emission box, 100 in each of the two fund boxes, and 1 in the genesis no-premine proof box. There is no founders' allocation. These genesis values are settings and are not yet fixed for the public testnet.
-- The emission contract releases the 177,291,250 over about 20 years: 93% to miners, 4% to the treasury and 3% to the liquidity fund.
-- The block reward starts at 75 YOLO and halves every 1,051,200 blocks (one year) for six steps: 75, 37.5, 18.75, 9.375, 4.6875 and 2.34375 YOLO. From height 6,307,200 it is 1.5 YOLO, until the emission box runs out at height 21,023,916.
+- The emission contract releases the 177,291,250 over about 25 years: 93% to miners, 4% to the treasury and 3% to the liquidity fund.
+- The block reward is 37.5 YOLO for the first 1,051,200 blocks (one year), 18.75 YOLO in the second year and 9.375 YOLO in the third. From height 3,153,600 it is 4.6875 YOLO, until the emission box runs out at height 26,258,941.
 - The no-premine proof box has a script that no key can spend. Like any box, it can be charged storage rent after a year.
 
 ## Tools

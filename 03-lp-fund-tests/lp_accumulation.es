@@ -1,88 +1,74 @@
 {
-  // ================================================================
-  // LP FUND ACCUMULATION CONTRACT v2.3
-  // ================================================================
-  // Holds the 3% LP share of each block until it is forwarded to the box
-  // that holds the LP fund NFT. No signature is needed on this script;
-  // what it allows is fixed by the two paths below.
+  //////////////////////////////////////////////////////////
+  // lp_accumulation.es — holding box for the LP fund's share of each block
+  //////////////////////////////////////////////////////////
+  // Author: cannonQ (2026)
   //
-  // v2.0 (2026-11 review fixes F-001, F-002, F-003, F-008, F-019, F-023,
-  // F-025): the destination is the holder of a constant NFT, not a script
-  // hash, and both paths conserve the sum of every input at this script.
+  // emission.es pays part of every block reward into a new box whose script hashes to
+  // the emission box's R5; these are those boxes. They wait here until they are
+  // forwarded into the LP fund, the box that holds the LP fund NFT (lp_fund.es). No one
+  // signs for a box here. It can be spent in only two ways: merged with other boxes at
+  // this script into one box at this script, or forwarded into whichever box holds the
+  // LP fund NFT.
   //
-  // v2.1 (2026-11 retest): the holder must carry the NFT at tokens(0), not
-  // at any index; the holder (INPUTS(0)) must not itself be at this script,
-  // so a box here holding the NFT is never a holder; the merge cooldown is
-  // 20,160 blocks (was 720). A fund whose NFT is sent to this script (for
-  // example by a signer-approved migration) is then locked permanently,
-  // and so is every later forward. Signers must never approve either
-  // accumulation script, or the emission script, as a migration target.
+  // Box:
+  //   value      nanoYOLO: one share as emission.es paid it, or the total of several
+  //              merged ones.
+  //   tokens     none. emission.es creates these boxes without tokens, and a merge may
+  //              spend only boxes without tokens and must create one without.
+  //   registers  none. emission.es writes none, and a merge's new box must have an
+  //              empty R4. No register of this box is read here.
+  //   The creation height matters: a box can be merged only once it is old enough.
   //
-  // v2.2 (2026-11 retest round 2, EA-N1): the transfer value bound counts
-  // every input at this script or at the holder's own script, so a holder
-  // script that also sums its own-script inputs (as the DAO treasury.es
-  // MERGE path does) cannot be paired with this path to skim the smaller
-  // of the two sums.
+  // Merge (no signature), when OUTPUTS(0) is at this script:
+  //   inputs       any number of boxes at this script, plus any others (one that pays
+  //                the fee, for example); the others are not read.
+  //   outputs      OUTPUTS(0) at this script, holding the merged value less at most the
+  //                merge fee; outputs at the miner fee script; any others are free.
+  //   data inputs  none.
+  //   Checked here, by every box at this script that is spent: OUTPUTS(0) holds at
+  //   least accSum (the total value of the inputs at this script) less mergeFee, which
+  //   is mergeFeePerBox for each input here of at least feeEligibleMin beyond the
+  //   first; the outputs at the miner fee script hold at least whatever OUTPUTS(0) is
+  //   short of accSum; this box and OUTPUTS(0) hold no tokens; HEIGHT is more than
+  //   cooldownBlocks past this box's creation height; OUTPUTS(0) was created at HEIGHT
+  //   or up to 10 blocks before it; OUTPUTS(0) has no registers.
   //
-  // v2.3 (2026-11 EKB audit, storage rent): the consolidation path may pay
-  // a merge fee out of the merged value, so that a merge can pay its own
-  // transaction fee and boxes are not left to pay storage rent after a
-  // year (two boxes yield 0.0005 YOLO, half the node's default minimum
-  // fee of 0.001; three or more cover it). The
-  // fee is at most mergeFeePerBox for each box merged beyond the first,
-  // counting only boxes of at least feeEligibleMin, and whatever O0 is
-  // short of accSum must be in outputs at the miner fee script. Each share
-  // box can be merged away once, so the fee taken over the life of the
-  // stream is at most mergeFeePerBox per share box. A box below
-  // feeEligibleMin earns no fee, so sending dust here to raise the count
-  // gains nothing. A merge of a single box pays no fee, as before.
+  // Forward into the LP fund (no signature asked by this script):
+  //   inputs       INPUTS(0) the box holding the LP fund NFT, not at this script; any
+  //                number of boxes at this script; others free (a fee input).
+  //   outputs      OUTPUTS(0) holding the LP fund NFT; others free (change, fee).
+  //   data inputs  none.
+  //   Checked here: INPUTS(0) and OUTPUTS(0) both hold the NFT at tokens(0) with amount
+  //   1; INPUTS(0) is not at this script; OUTPUTS(0) holds at least the total value of
+  //   every input at this script or at INPUTS(0)'s script. Everything else, OUTPUTS(0)'s
+  //   script included, is left to INPUTS(0)'s own script. lp_fund.es needs 2 of its 3
+  //   signers on every spend, and its consolidation path is the one that takes these
+  //   boxes in.
   //
-  // Constant:
-  //   lpNftId = id of the one-unit LP fund NFT, fixed when the genesis
-  //   state is built (placeholder LP_NFT_ID_PLACEHOLDER, substituted at
-  //   compile time). It differs from the treasury NFT, so this script
-  //   and the treasury accumulation script compile to different trees.
-  //   The stream follows the NFT, so a migrated LP fund keeps receiving
-  //   it if its contract has a deposit path.
-  //
-  // accSum = sum of the values of all inputs at this script.
-  //
-  // PATH 1, CONSOLIDATION (unsigned, for a keeper):
-  //   [accumulation boxes, optional fee input] -> [O0, fee, optional change]
-  //   O0: this script; value >= accSum - mergeFee; no tokens; no registers;
-  //       creation height in [HEIGHT - 10, HEIGHT].
-  //   mergeFee = mergeFeePerBox * (eligible boxes - 1), 0 if fewer than two;
-  //   an eligible box is an input at this script of at least feeEligibleMin.
-  //   Outputs at the miner fee script hold at least accSum - O0.value.
-  //   SELF: no tokens, and created more than 20,160 blocks (7 days) ago
-  //   (F-025). Because O0 may be created up to 10 blocks in the past, a
-  //   merged box can be merged again after 20,150 blocks: the effective
-  //   cooldown is the constant minus 10.
-  //   A fee above mergeFee, and any change, come from a separate input.
-  //
-  // PATH 2, TRANSFER (forward into the LP fund NFT holder):
-  //   [NFT holder, accumulation boxes, fee input] -> [O0, change, fee]
-  //   INPUTS(0) and O0 both hold the LP fund NFT at tokens(0) (amount 1).
-  //   INPUTS(0) is not at this script.
-  //   O0.value >= the sum of the values of all inputs at this script
-  //   or at INPUTS(0)'s script (INPUTS(0) included).
-  //   INPUTS(0)'s own script decides everything else; on the LP fund
-  //   script an honest forward uses its consolidation path (2 of 3).
-  //
-  // Required layout: O0 as above; the consolidation path also sums the
-  // outputs at the miner fee script, and reads no other output. Reads that
-  // can fail sit inside the branch that needs them.
-  // ================================================================
+  // Nuance: the destination is whatever box holds the NFT, not a fixed script, so if
+  // lp_fund.es migrates the NFT to another script, forwards follow it there. If the
+  // NFT's one unit ever sits in a box at this script, that box can never be spent (it
+  // holds a token, and a holder may not be at this script) and nothing here can be
+  // forwarded again. A merge of n eligible boxes pays n - 1 fees and leaves n - 1
+  // fewer boxes, so the fees over the life of the stream come to at most
+  // mergeFeePerBox per box.
+  //////////////////////////////////////////////////////////
 
+  // Placeholder; the real value must be the id of the NFT lp_fund.es holds at
+  // tokens(0). It is the only value here that names the LP fund, so a copy of this
+  // script built around another fund's NFT compiles to a different tree.
   val lpNftId: Coll[Byte] = fromBase16("LP_NFT_ID_PLACEHOLDER")
+  // A box may be merged only once HEIGHT is more than this many blocks past its
+  // creation height.
   val cooldownBlocks: Int = 20160
   // 0.0005 YOLO for each box merged beyond the first.
   val mergeFeePerBox: Long = 500000L
-  // 0.025 YOLO. On the planned schedule no share the emission contract
-  // pays is below 0.03 YOLO, so every real share box counts.
+  // 0.025 YOLO. Only boxes of at least this value count towards the merge fee, so
+  // sending dust here to raise the count gains nothing.
   val feeEligibleMin: Long = 25000000L
-  // YOLO's standard miner fee script, the same bytes the two fund
-  // contracts use.
+  // The miner fee script, the tree a transaction's fee output is paid to. lp_fund.es
+  // pins the same bytes.
   val minerFeeScript: Coll[Byte] = fromBase16("1005040004000e36100204a00b08cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798ea02d192a39a8cc7a701730073011001020402d19683030193a38cc7b2a57300000193c2b2a57301007473027303830108cdeeac93b1a57304")
 
   val out0 = OUTPUTS(0)
@@ -93,14 +79,12 @@
     b.tokens.size > 0 && b.tokens(0) == (lpNftId, 1L)
   }
 
-  // ---- PATH 1: CONSOLIDATION ----
-  // Everything this path needs is computed inside it, behind the test that
-  // O0 is at this script, so a forward (path 2) does not pay for it.
-  // Whatever O0 holds below accSum must be matched by outputs at the miner
-  // fee script. The test is on the amount: a keeper who pays the fee from
-  // an own input may take the shortfall as change, which leaves the keeper
-  // no better off than paying nothing. Only the miner of the block gains,
-  // by at most mergeFee.
+  // ---- Merge ----
+  // Everything this path needs is computed inside this branch, which is only entered
+  // when OUTPUTS(0) is at this script.
+  // The shortfall test is on amounts: whoever builds the merge and funds the fee from
+  // an input of their own may take the shortfall back as change, but then gets back
+  // no more than that input held. Only the block's miner gains, by at most mergeFee.
   val isConsolidation: Boolean = if (out0.propositionBytes == SELF.propositionBytes) {
     val accBoxes = INPUTS.filter { (b: Box) =>
       b.propositionBytes == SELF.propositionBytes
@@ -115,13 +99,20 @@
     feePaid >= accSum - out0.value &&
     SELF.tokens.size == 0 &&
     out0.tokens.size == 0 &&
+    // OUTPUTS(0) may be dated up to 10 blocks back, so a merged box can be merged
+    // again after cooldownBlocks - 10 blocks.
     HEIGHT > SELF.creationInfo._1 + cooldownBlocks &&
     out0.creationInfo._1 >= HEIGHT - 10 &&
     out0.creationInfo._1 <= HEIGHT &&
+    // Registers are filled from R4 upward, so an empty R4 means no registers at all.
     out0.R4[Coll[Byte]].isEmpty
   } else { false }
 
-  // ---- PATH 2: TRANSFER TO THE LP FUND NFT HOLDER ----
+  // ---- Forward into the LP fund NFT holder ----
+  // INPUTS(0) may not be at this script, so a box here that holds the NFT can never
+  // act as the holder. The value bound counts every input at the holder's own script
+  // as well as those here, so OUTPUTS(0) must hold all of both: a box at the holder's
+  // script spent beside these cannot be counted for them.
   val isTransfer: Boolean =
     holdsNft(INPUTS(0)) &&
     INPUTS(0).propositionBytes != SELF.propositionBytes &&
