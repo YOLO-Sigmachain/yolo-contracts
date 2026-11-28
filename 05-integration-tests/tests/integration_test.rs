@@ -82,7 +82,7 @@ const LP_PCT: u64 = 3;
 const EMISSION_TREE_HEX: &str = include_str!("../../01-emission-tests/trees/emission.hex");
 const EMISSION_TREE_HASH: &str = "91eb745f2b44f255327a1e8720196944a34921e9e65e39bc275a406557fc0fe5";
 
-// Accumulation scripts v2.2: destination = holder of a constant NFT at tokens(0),
+// Accumulation scripts v2.3: destination = holder of a constant NFT at tokens(0),
 // not itself at the accumulation script; merge cooldown 20,160 blocks; the transfer
 // successor carries every input at the accumulation script or at the holder's own
 // script (v2.2, EA-N1). They embed no script hash, so they do not change when a
@@ -92,8 +92,8 @@ const LP_ACCUM_TREE_HEX: &str = include_str!("../../03-lp-fund-tests/trees/lp_ac
 
 /// Genesis emission box R4 and R5 for the test NFT ids: blake2b256 of the
 /// treasury and LP accumulation trees (F-015). Real ids give other values.
-const GENESIS_R4: &str = "2c923241dde1aba4f3d78d2b3719885a116894025832c9638ac4139be1ed611d";
-const GENESIS_R5: &str = "f1816cc630c3dec827c5ef0c1c1263603bb0729b7752275a2e45762a55394a03";
+const GENESIS_R4: &str = "2edb63d22a4d06e8ca2d5651709de39f54f7713fd533808bc504f6bac77952a8";
+const GENESIS_R5: &str = "f71a26ce0691b2552ab9e1affa64fe9470e04d15ad60e3d68aaea86b2cf98d74";
 
 // Governance scripts v2.2 (used in the forward tests 3b and 4b).
 const TREASURY_GOV_TREE_HEX: &str = include_str!("../../02-treasury-tests/trees/treasury_governance.hex");
@@ -1275,8 +1275,8 @@ mod test12_ea_n1_dao_treasury {
     const DAO_TREASURY_TREE_HEX: &str = include_str!("../trees/dao_treasury_tree.hex");
     const DAO_TREASURY_NFT: [u8; 32] = [0xDD; 32];
     /// blake2b256 of treasury_accumulation.es compiled with TREASURY=dd..dd
-    /// (`compile/gen_trees.py --ids TREASURY=dd..dd`, v2.2).
-    const ACCUM_DD_TREE_HASH: &str = "a86c1bdfb01eafa05fa6ae5a0bfa9df625428a5e4fdcb458f6fe411d5a88ee26";
+    /// (`compile/gen_trees.py --ids TREASURY=dd..dd`, v2.3).
+    const ACCUM_DD_TREE_HASH: &str = "dae4f7575d7756c629df368360075fca18b34b5117df6f3eb2ca839038a9a791";
 
     /// The treasury accumulation tree with the DAO treasury NFT id. The id is a
     /// segregated constant, so swapping its bytes gives the compiler's output for

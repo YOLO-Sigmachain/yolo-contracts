@@ -1,5 +1,5 @@
-//! lp_fund_test.rs: ErgoTree evaluation tests for the LP fund contracts v2.2
-//! (fund v2.2, accumulation v2.2).
+//! lp_fund_test.rs: ErgoTree evaluation tests for the LP fund contracts
+//! (fund v2.2, accumulation v2.3).
 //!
 //! Trees: `trees/lp_fund.hex` and `trees/lp_accumulation.hex`, written by
 //! `05-integration-tests/compile/gen_trees.py` from the .es sources in this crate
@@ -55,9 +55,9 @@ type Blake2b256 = Blake2b<U32>;
 const GOVERNANCE_TREE_HEX: &str = include_str!("../trees/lp_fund.hex");
 const ACCUMULATION_TREE_HEX: &str = include_str!("../trees/lp_accumulation.hex");
 
-/// blake2b256 of the two trees above (re-pinned 2026-11-12, v2.2, test NFT id).
+/// blake2b256 of the two trees above (re-pinned 2026-11-27: governance v2.2, accumulation v2.3; test NFT id).
 const GOVERNANCE_TREE_HASH: &str = "d5b9ff015760812797db3f2fcd02c837f5758645ecd3247f6d9d7a21d5add2f1";
-const ACCUMULATION_TREE_HASH: &str = "f1816cc630c3dec827c5ef0c1c1263603bb0729b7752275a2e45762a55394a03";
+const ACCUMULATION_TREE_HASH: &str = "f71a26ce0691b2552ab9e1affa64fe9470e04d15ad60e3d68aaea86b2cf98d74";
 
 /// ErgoTreePredef.feeProposition(720): the standard miner fee script.
 const MINER_FEE_HEX: &str = "1005040004000e36100204a00b08cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798ea02d192a39a8cc7a701730073011001020402d19683030193a38cc7b2a57300000193c2b2a57301007473027303830108cdeeac93b1a57304";
@@ -1259,6 +1259,54 @@ mod phase7_accumulation {
         assert_false(&tree, &build_context(a.clone(), vec![padded], MH), "registers");
         let tok = make_box(&tree, 10 * NANOCOIN, vec![token([0x55; 32], 9)], HashMap::new(), MH);
         assert_false(&tree, &build_context(a, vec![tok], MH), "token");
+    }
+
+    /// v2.3: a merge may pay a miner fee of 0.0005 YOLO for each box beyond the
+    /// first, counting only boxes of 0.025 YOLO or more, and only into outputs at
+    /// the miner fee script.
+    #[test]
+    fn v23_merge_fee() {
+        let tree = load_accumulation_tree();
+        let h = MH;
+        let per_box = 500_000u64;      // mergeFeePerBox
+        let eligible_min = 25_000_000u64; // feeEligibleMin
+        let ins = vec![accum_box(10 * NANOCOIN, 100), accum_box(5 * NANOCOIN, 100), accum_box(NANOCOIN, 100)];
+        let sum = 16 * NANOCOIN;
+        let fee = 2 * per_box; // three eligible boxes
+        let all = |ins: &Vec<ErgoBox>, outs: Vec<ErgoBox>, want: bool, msg: &str| {
+            for i in 0..ins.len() {
+                let ctx = build_context_multi(ins.clone(), i, outs.clone(), h);
+                if want { assert_true(&tree, &ctx, msg) } else { assert_false(&tree, &ctx, msg) }
+            }
+        };
+        let merged = |v: u64| make_output_box(&tree, v, h);
+        all(&ins, vec![merged(sum - fee), fee_box(fee, h)], true, "full fee to the miner");
+        all(&ins, vec![merged(sum - per_box), fee_box(per_box, h)], true, "less than the full fee");
+        all(&ins, vec![merged(sum)], true, "no fee taken");
+        all(&ins, vec![merged(sum - fee - 1), fee_box(fee + 1, h)], false, "one nano over the fee");
+        all(&ins, vec![merged(sum - fee)], false, "shortfall with no fee output");
+        all(&ins, vec![merged(sum - fee), fee_box(fee - 1, h)], false, "fee output one nano short");
+        all(&ins, vec![merged(sum - fee), make_output_box(&load_tree(DUMMY_TREE_HEX), fee, h)], false,
+            "shortfall paid to another script");
+        // The fee may be split over several fee outputs.
+        all(&ins, vec![merged(sum - fee), fee_box(per_box, h), fee_box(per_box, h)], true, "two fee outputs");
+        // A keeper who pays more than the shortfall from an own input changes nothing here.
+        all(&ins, vec![merged(sum - fee), fee_box(fee + 1_000_000, h)], true, "larger fee output");
+
+        // A single box pays no fee.
+        let one = vec![accum_box(10 * NANOCOIN, 100)];
+        all(&one, vec![merged(10 * NANOCOIN)], true, "single box, value kept");
+        all(&one, vec![merged(10 * NANOCOIN - per_box), fee_box(per_box, h)], false, "single box, fee taken");
+
+        // Boxes below feeEligibleMin do not count.
+        let dust = vec![accum_box(10 * NANOCOIN, 100), accum_box(eligible_min - 1, 100), accum_box(eligible_min - 1, 100)];
+        let dsum = 10 * NANOCOIN + 2 * (eligible_min - 1);
+        all(&dust, vec![merged(dsum)], true, "dust merged in full");
+        all(&dust, vec![merged(dsum - per_box), fee_box(per_box, h)], false, "dust earns no fee");
+        let edge = vec![accum_box(10 * NANOCOIN, 100), accum_box(eligible_min, 100)];
+        let esum = 10 * NANOCOIN + eligible_min;
+        all(&edge, vec![merged(esum - per_box), fee_box(per_box, h)], true, "box of exactly feeEligibleMin counts");
+        all(&edge, vec![merged(esum - per_box - 1), fee_box(per_box + 1, h)], false, "one box beyond the first, not two");
     }
 }
 
