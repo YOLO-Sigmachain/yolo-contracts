@@ -38,7 +38,7 @@ Reading the diagrams below: spent boxes are on the left, created boxes on the ri
 
 ### Block reward
 
-The miner of every block includes this transaction; the YOLO node builds it in `YoloEmissionTx.scala`. It spends the emission box and splits the block reward: 4 parts in 100 to the treasury accumulation script, 3 to the LP accumulation script, and the rest to the miner. The miner's output uses the standard Ergo miner reward script for the key in the block header, with a 2,880-block lock. The reward starts at 75 YOLO, halves every 1,051,200 blocks (one year) five times down to 2.34375 YOLO, and is 1.5 YOLO from height 6,307,200 on.
+The miner of every block includes this transaction; the YOLO node builds it in `YoloEmissionTx.scala`. It spends the emission box and splits the block reward: 4 parts in 100 to the treasury accumulation script, 3 to the LP accumulation script, and the rest to the miner. The miner's output uses the standard Ergo miner reward script for the key in the block header, with a 2,880-block lock. The reward is 37.5 YOLO up to height 1,051,199 (one year), 18.75 YOLO in the second year and 9.375 YOLO in the third, and is 4.6875 YOLO from height 3,153,600 on.
 
 ```mermaid
 %% block reward, normal path · emission.es PATH 1 · YoloEmissionTx.build
@@ -70,7 +70,7 @@ flowchart LR
 
 ### Final block reward
 
-When the emission box holds no more than one block reward, the node builds the terminal form instead. The whole remaining value is split 4 / 3 / 93 in the same way, nothing is left in an emission box, and the emission NFT is burned. With a genesis value of 177,291,250 YOLO (the devnet config's value) this happens once, at height 21,023,916 (about 20 years), on a box of 1.0 YOLO.
+When the emission box holds no more than one block reward, the node builds the terminal form instead. The whole remaining value is split 4 / 3 / 93 in the same way, nothing is left in an emission box, and the emission NFT is burned. With a genesis value of 177,291,250 YOLO (the devnet config's value) this happens once, at height 26,258,941 (about 25 years), on a box of 1.5625 YOLO.
 
 ```mermaid
 %% block reward, terminal path · emission.es PATH 2 · YoloEmissionTx.build
