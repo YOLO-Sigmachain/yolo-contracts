@@ -1,0 +1,916 @@
+#!/usr/bin/env python3
+"""keeper: merge old fund-income boxes at one of YOLO's two accumulation contracts.
+
+Each block pays the treasury's share and the liquidity fund's share into a new box at that
+fund's accumulation script. This tool merges old boxes of ONE fund into a single box at the
+same script, by the contract's merge path. A merge needs no fund key: anyone may run it.
+Run once per fund; it is a one-shot command, safe to run again or on a timer.
+
+  keeper.py treasury                     dry run: choose boxes, build, print the summary
+  keeper.py lp --send                    build, print, ask for a typed YES, send
+  keeper.py treasury --send --yes        unattended (no question)
+  keeper.py lp --own-box --send --api-key-file key.txt
+                                         add a plain key box of the node wallet, signed
+
+Two layouts, both checked against the compiled contracts:
+  A (default, no key needed): inputs = the accumulation boxes; outputs = O0 the merged box
+    at the same script (no tokens, no registers), O1 the one miner fee output. Sent unsigned
+    through POST /transactions. The fee comes out of the merge, so it must be within the
+    contract's ceiling: 0.0005 YOLO for each input of at least 0.025 YOLO beyond the first.
+  B (--own-box): the same, plus one box of the node wallet (plain P2PK, no tokens) after the
+    accumulation boxes; outputs = O0, O1 change back to that box's address, O2 the miner fee.
+    Signed through the node wallet (/wallet/transaction/sign; the wallet must be unlocked and
+    the API key is read from --api-key-file). The wallet box pays what the ceiling does not
+    cover. Use it for merges of one or two boxes, and to rebuild a merge that was not mined
+    within its window (a node that refused its boxes admits a spend of them only beside a
+    signed plain key box).
+
+Choosing boxes, at the next block (tip + 1):
+  - the scan of the accumulation address is paged and bounded (--scan-limit);
+  - the first --reserve boxes that `fundsign.py forward` would take are left alone (same
+    ascending index order, same filter: no tokens, value at least --reserve-min-box);
+  - boxes spent by a transaction in the node's pool are dropped; if a merge of this fund is
+    already in the pool the tool says so and stops;
+  - only boxes with no tokens, no registers and created at least 20,161 blocks before the
+    next block qualify;
+  - boxes of at least 0.025 YOLO first, oldest creation height first; dust only into room
+    left over; capped by --max-boxes and by the relay size limit (98,304 bytes);
+  - fewer than --min-boxes boxes of at least 0.025 YOLO: nothing is built, unless
+    --allow-small, or the oldest box chosen is within --rent-margin blocks of the one-year
+    storage rent age.
+
+Every output is dated with the node's current height. The merge must be mined within the
+next 10 blocks; a merge not mined by then is treated as refused somewhere: rebuild it with
+--own-box. Do not run this while a fund signing round (forward) is open: a merge of a box the
+forward names voids the signed forward.
+
+Exit status: 0 when a merge was built (and sent with --send) or when there is nothing to do;
+1 on any error, with the message on stderr.
+
+Python 3.8+, standard library only. The node needs extraIndex = true.
+"""
+import argparse, hashlib, ipaddress, json, os, re, sys, urllib.error, urllib.parse, urllib.request
+from decimal import Decimal, InvalidOperation
+
+NANO = 10**9
+# The standard miner fee script (the same bytes the accumulation contracts name).
+MINER_FEE_TREE = ("1005040004000e36100204a00b08cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+                  "ea02d192a39a8cc7a701730073011001020402d19683030193a38cc7b2a57300000193c2b2a57301007473027303830108"
+                  "cdeeac93b1a57304")
+
+# ---- from the accumulation contracts (treasury_accumulation.es, lp_accumulation.es)
+COOLDOWN = 20160               # cooldownBlocks: mined height must be > creation height + 20160
+OUT_WINDOW = 10                # O0 creation height must be within HEIGHT - 10 .. HEIGHT
+MERGE_FEE_PER_BOX = 500_000    # mergeFeePerBox, 0.0005 YOLO
+FEE_ELIGIBLE_MIN = 25_000_000  # feeEligibleMin, 0.025 YOLO
+
+# ---- node and chain
+NODE_MIN_FEE = 1_000_000       # node minimalFeeAmount (application.conf); /transactions/check does not apply it
+FEE_CAP = 10_000_000           # this tool refuses a fee above 0.01 YOLO (a typo guard, as in fundsign.py)
+SIZE_LIMIT = 98_304            # relay size limit, maxTransactionSize (application.conf)
+MIN_VALUE_PER_BYTE = 360       # Parameters.MinValuePerByteDefault
+RENT_AGE = 1_051_200           # storage rent period, one year of blocks
+MIN_BOX = 1_000_000            # smallest change output this tool creates (as in fundsign.py)
+P2PK_PROOF_BYTES = 56          # one Schnorr signature: 24-byte challenge + 32-byte response
+P2PK_PROOF_BOUND = 100         # what the size cap allows for it, with room to spare
+FUNDS = {"treasury": "R4", "lp": "R5"}     # emission box register holding the accumulation script hash
+NAMES = {"treasury": "Treasury", "lp": "Liquidity fund"}
+FUNDSIGN_MAX_BOXES = 50        # fundsign.py forward --max-boxes default
+FUNDSIGN_MIN_BOX = "0.01"      # fundsign.py forward --min-box default
+
+SCAN_PAGE = 500
+POOL_PAGE = 100
+POOL_MAX_PAGES = 50
+BYIDS_CHUNK = 500
+
+# Relay cost of a merge, measured on a private chain: {number of accumulation boxes: cost}.
+# EMPTY: no merge has been measured yet. Do not fill it from the forward's numbers (a forward
+# of 189 boxes cost about 1,000,000; the merge is a different path and grows roughly with the
+# square of the box count). --max-boxes 50 is provisional until this table has real entries.
+COST_TABLE = {}
+
+ID_RE = re.compile(r"[0-9a-f]{64}")
+HEX_RE = re.compile(r"(?:[0-9a-f]{2})+")
+P2PK_RE = re.compile(r"0008cd[0-9a-f]{66}")
+
+
+class Fail(Exception):
+    pass
+
+
+def check_id(s, what="box id"):
+    if not isinstance(s, str) or not ID_RE.fullmatch(s):
+        raise Fail(f"not a valid {what}: {str(s)[:80]!r}")
+    return s
+
+
+def check_hex(s, what):
+    if not isinstance(s, str) or not HEX_RE.fullmatch(s):
+        raise Fail(f"{what} is not lowercase hex of even length")
+    return s
+
+
+def is_int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def is_p2pk(tree):
+    return isinstance(tree, str) and P2PK_RE.fullmatch(tree) is not None
+
+
+def vlq(n):
+    if n < 0:
+        raise ValueError("negative vlq")
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        if n:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+
+def read_vlq(b, i):
+    n = shift = 0
+    while True:
+        if i >= len(b):
+            raise Fail("truncated register value")
+        c = b[i]
+        i += 1
+        n |= (c & 0x7F) << shift
+        if not c & 0x80:
+            return n, i
+        shift += 7
+
+
+def dec_bytes(hexv):
+    b = bytes.fromhex(hexv)
+    if not b or b[0] != 0x0E:
+        raise Fail(f"register is not Coll[Byte]: {hexv[:16]}")
+    n, i = read_vlq(b, 1)
+    if i + n != len(b):
+        raise Fail("bad Coll[Byte] length")
+    return b[i:]
+
+
+def b2b(b):
+    return hashlib.blake2b(b, digest_size=32).digest()
+
+
+def to_nano(text):
+    try:
+        d = Decimal(text)
+    except InvalidOperation:
+        raise Fail(f"not an amount: {text}")
+    n = d * NANO
+    if not d.is_finite() or n != n.to_integral_value() or n <= 0:
+        raise Fail(f"amount must be positive with at most 9 decimals: {text}")
+    return int(n)
+
+
+def coins(n):
+    sign, n = ("-", -n) if n < 0 else ("", n)
+    s = f"{n // NANO:,}.{n % NANO:09d}".rstrip("0").rstrip(".")
+    return sign + s + " YOLO"
+
+
+# ---------------------------------------------------------------- node
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """The API key and signing requests go only to the address given; a redirect is refused."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise Fail(f"the node answered with a redirect (HTTP {code}); refusing to follow it")
+
+
+OPENER = urllib.request.build_opener(NoRedirect)
+
+
+def is_loopback(url):
+    host = urllib.parse.urlsplit(url).hostname or ""
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def node_message(body):
+    """The node's error text. Its 400 replies can quote the whole request first, so only the
+    text after the quoted request is kept."""
+    try:
+        d = json.loads(body)
+        d = d.get("detail") or d.get("reason") or ""
+    except (ValueError, AttributeError):
+        d = body.decode(errors="replace") if isinstance(body, bytes) else str(body)
+    if not isinstance(d, str):
+        d = json.dumps(d)
+    i = d.rfind("). ")
+    if i >= 0:
+        d = d[i + 3:]
+    elif "Request(" in d:
+        d = "(message withheld: it quotes the request)"
+    return d[-300:]
+
+
+class Node:
+    def __init__(self, url, key_file=None):
+        self.url = url.rstrip("/")
+        if not is_loopback(self.url):
+            print(f"keeper: WARNING: --node {self.url} is not a loopback address; requests "
+                  "(and the API key, if one is given) go over the network", file=sys.stderr)
+        self.key = ""
+        if key_file:
+            with open(key_file) as f:
+                self.key = f.read().strip()
+
+    def call(self, path, data=None):
+        headers = {"Content-Type": "application/json"}
+        if self.key:
+            headers["api_key"] = self.key
+        req = urllib.request.Request(
+            self.url + path, data=None if data is None else json.dumps(data).encode(), headers=headers)
+        try:
+            with OPENER.open(req, timeout=90) as r:
+                body = r.read()
+                return json.loads(body) if body else None
+        except urllib.error.HTTPError as e:
+            raise Fail(f"node refused {path.split('?')[0][:80]}: HTTP {e.code}: {node_message(e.read())}")
+        except (urllib.error.URLError, OSError) as e:
+            raise Fail(f"cannot reach node at {self.url}: {e}")
+
+    def height(self):
+        h = self.call("/info")["fullHeight"]
+        if not is_int(h) or h < 0:
+            raise Fail("the node reported no full height")
+        return h
+
+    def box(self, box_id):
+        return self.call(f"/utxo/byId/{check_id(box_id)}")
+
+    def raw(self, box_id):
+        return self.call(f"/utxo/byIdBinary/{check_id(box_id)}")["bytes"]
+
+    def address_of(self, tree):
+        try:
+            check_hex(tree, "ergoTree")
+            return self.call(f"/utils/ergoTreeToAddress/{tree}")["address"]
+        except (Fail, KeyError, TypeError):
+            return "script " + str(tree)[:24] + "..."
+
+
+def items_of(r):
+    return r["items"] if isinstance(r, dict) else r
+
+
+# ---------------------------------------------------------------- the fund's script
+
+def accumulation_tree(node, fund):
+    """The fund's accumulation script, found in a recent block's emission transaction and
+    checked against the hash the genesis emission box holds (R4 treasury, R5 liquidity fund).
+    Never hard-coded."""
+    g = node.call("/utxo/genesis")
+    if not isinstance(g, list) or len(g) < 3 or not g[0].get("assets"):
+        raise Fail("this node's genesis does not look like a YOLO genesis")
+    want = dec_bytes(g[0]["additionalRegisters"][FUNDS[fund]])
+    other = dec_bytes(g[0]["additionalRegisters"][FUNDS["lp" if fund == "treasury" else "treasury"]])
+    if want == other:
+        raise Fail("the genesis names the same accumulation script for both funds")
+    tip = node.height()
+    for h in range(tip, max(tip - 50, 0), -1):
+        hid = check_id(node.call(f"/blocks/at/{int(h)}")[0], "block id")
+        for o in node.call(f"/blocks/{hid}/transactions")["transactions"][0]["outputs"]:
+            t = o.get("ergoTree")
+            if isinstance(t, str) and HEX_RE.fullmatch(t) and b2b(bytes.fromhex(t)) == want:
+                return t
+    raise Fail(f"no {fund} accumulation output found in the last 50 blocks")
+
+
+# ---------------------------------------------------------------- reading the chain and the pool
+
+def scan_boxes(node, tree, limit):
+    """Unspent boxes at the script from the node's index, in ascending index order, as
+    `fundsign.py forward` reads them. Paged, and bounded by `limit`. Returns (boxes, stopped)."""
+    out, seen, offset = [], set(), 0
+    while len(out) < limit:
+        page = min(SCAN_PAGE, limit - len(out))
+        items = items_of(node.call(
+            f"/blockchain/box/unspent/byErgoTree?offset={offset}&limit={page}&sortDirection=asc", tree))
+        if not items:
+            return out, False
+        for b in items:
+            if b.get("boxId") not in seen:
+                seen.add(b["boxId"])
+                out.append(b)
+        if len(items) < page:
+            return out, False
+        offset += page
+    return out, True
+
+
+def present_boxes(node, ids):
+    """The boxes the node holds as unspent (POST /utxo/withPool/byIds), by id. This view adds
+    the pool's outputs to the UTXO set; it does NOT drop boxes the pool spends."""
+    found = {}
+    for i in range(0, len(ids), BYIDS_CHUNK):
+        chunk = [check_id(x) for x in ids[i:i + BYIDS_CHUNK]]
+        for b in node.call("/utxo/withPool/byIds", chunk) or []:
+            if isinstance(b, dict) and b.get("boxId") in chunk:
+                found[b["boxId"]] = b
+    return found
+
+
+def pool_txs(node, tree):
+    """Pool transactions with an input or an output at `tree`. Paged and bounded: an unbounded
+    pool means the spent check cannot be trusted, so the tool stops."""
+    out, offset = [], 0
+    for _ in range(POOL_MAX_PAGES):
+        items = items_of(node.call(f"/transactions/unconfirmed/byErgoTree?offset={offset}&limit={POOL_PAGE}", tree))
+        if not items:
+            return out
+        out.extend(items)
+        if len(items) < POOL_PAGE:
+            return out
+        offset += POOL_PAGE
+    raise Fail(f"the pool holds more than {POOL_PAGE * POOL_MAX_PAGES} transactions at this script; "
+               "cannot check which boxes they spend, so nothing is built")
+
+
+def pool_view(txs, tree, known_ids):
+    """(ids spent by pool transactions, pending merges of this fund). A merge is a pool
+    transaction whose output 0 is at the script and which spends a box at the script."""
+    spent, merges = set(), []
+    for tx in txs:
+        ins = tx.get("inputs") or []
+        for i in ins:
+            spent.add(i.get("boxId"))
+        outs = tx.get("outputs") or []
+        if outs and outs[0].get("ergoTree") == tree and any(
+                i.get("ergoTree") == tree or i.get("boxId") in known_ids for i in ins):
+            merges.append(tx)
+    return spent, merges
+
+
+# ---------------------------------------------------------------- choosing (pure)
+
+def fee_ceiling(n_eligible):
+    """What the contract lets the fund give: 0.0005 YOLO per eligible input beyond the first."""
+    return (n_eligible - 1) * MERGE_FEE_PER_BOX if n_eligible > 1 else 0
+
+
+def out_size(value, tree_hex, height, assets=(), regs=None):
+    """Serialized size of an output inside a transaction (no token ids table)."""
+    n = len(vlq(value)) + len(tree_hex) // 2 + len(vlq(height)) + 1
+    n += sum(1 + len(vlq(a["amount"])) for a in assets)
+    n += 1 + sum(len(v) // 2 for v in (regs or {}).values())
+    return n
+
+
+def tx_size(tx, proof_lens):
+    """Serialized size of the transaction with the given proof length per input. Each input:
+    32-byte id, proof length, proof, an empty context extension (1 byte)."""
+    n = len(vlq(len(tx["inputs"])))
+    for i, _ in enumerate(tx["inputs"]):
+        pl = proof_lens[i]
+        n += 32 + len(vlq(pl)) + pl + 1
+    n += len(vlq(len(tx["dataInputs"]))) + 32 * len(tx["dataInputs"])
+    ids = []
+    for o in tx["outputs"]:
+        for a in o["assets"]:
+            if a["tokenId"] not in ids:
+                ids.append(a["tokenId"])
+    n += len(vlq(len(ids))) + 32 * len(ids)
+    n += len(vlq(len(tx["outputs"])))
+    for o in tx["outputs"]:
+        n += out_size(o["value"], o["ergoTree"], o["creationHeight"], o["assets"], o["additionalRegisters"])
+    return n
+
+
+def size_bound(n_acc, tree_hex, keeper):
+    """An upper bound of the merge's size with n_acc accumulation inputs (values at 9 bytes,
+    heights at 5, the keeper's signature at P2PK_PROOF_BOUND)."""
+    n = 3 + n_acc * 34 + 1 + 1 + 1
+    n += 9 + len(tree_hex) // 2 + 5 + 2 + 9 + len(MINER_FEE_TREE) // 2 + 5 + 2
+    if keeper:
+        n += 32 + 1 + P2PK_PROOF_BOUND + 1 + 9 + 36 + 5 + 2
+    return n
+
+
+REASONS = ("reserved for the signers' next forward", "spent by a pool transaction", "no longer unspent",
+           "holding tokens (can never be merged)", "carrying registers", "too young",
+           "of at least 0.025 YOLO over the cap", "dust with no room left", "at another script")
+
+
+def select(scanned, present, pool_spent, tree, tip, reserve, reserve_min, max_boxes, with_keeper):
+    """Choose the boxes to merge. `scanned` is the index's list in ascending order; `present`
+    the ids the node holds unspent; `pool_spent` the ids pool transactions spend. Qualifying at
+    tip + 1: no tokens, no registers, creationHeight <= tip - COOLDOWN. Boxes of at least
+    0.025 YOLO first, oldest creation height first; dust only into room left over."""
+    left = {r: [] for r in REASONS}
+    reserved, eligible, dust = 0, [], []
+    for pos, b in enumerate(scanned):
+        bid = b.get("boxId")
+        if b.get("ergoTree") != tree:
+            left["at another script"].append(bid)
+            continue
+        if bid not in present:
+            left["no longer unspent"].append(bid)
+            continue
+        b = present[bid]
+        if b.get("ergoTree") != tree:
+            left["at another script"].append(bid)
+            continue
+        if reserved < reserve and not b["assets"] and b["value"] >= reserve_min:
+            reserved += 1
+            left["reserved for the signers' next forward"].append(bid)
+            continue
+        if bid in pool_spent:
+            left["spent by a pool transaction"].append(bid)
+        elif b["assets"]:
+            left["holding tokens (can never be merged)"].append(bid)
+        elif b["additionalRegisters"]:
+            left["carrying registers"].append(bid)
+        elif not is_int(b["creationHeight"]) or b["creationHeight"] > tip - COOLDOWN:
+            left["too young"].append(bid)
+        elif b["value"] >= FEE_ELIGIBLE_MIN:
+            eligible.append((b["creationHeight"], pos, b))
+        else:
+            dust.append((b["creationHeight"], pos, b))
+    eligible.sort(key=lambda t: t[:2])
+    dust.sort(key=lambda t: t[:2])
+    chosen, over_cap = [], []
+    for group, over in ((eligible, "of at least 0.025 YOLO over the cap"), (dust, "dust with no room left")):
+        for _, _, b in group:
+            if len(chosen) < max_boxes and size_bound(len(chosen) + 1, tree, with_keeper) <= SIZE_LIMIT:
+                chosen.append(b)
+            else:
+                left[over].append(b["boxId"])
+                over_cap.append(b)
+    n_el = sum(1 for b in chosen if b["value"] >= FEE_ELIGIBLE_MIN)
+    return {"chosen": chosen, "eligible": n_el, "dust": len(chosen) - n_el, "left": left,
+            "qualifying": len(eligible) + len(dust), "over_cap": over_cap}
+
+
+# ---------------------------------------------------------------- building (pure)
+
+def out_box(value, tree, height):
+    return {"value": value, "ergoTree": tree, "creationHeight": height, "assets": [], "additionalRegisters": {}}
+
+
+def min_value(o):
+    """The least value the node accepts for this box: its size, as a box, times 360."""
+    return (out_size(o["value"], o["ergoTree"], o["creationHeight"], o["assets"], o["additionalRegisters"])
+            + 32 + 3) * MIN_VALUE_PER_BYTE
+
+
+def build_merge(acc, tree, height, fee, keeper=None):
+    """The merge transaction (unsigned) and its figures. acc: the accumulation boxes (full
+    boxes), tree: their script, height: the node's full height (every output is dated with it),
+    fee: the whole miner fee in nanoYOLO, keeper: an optional plain P2PK box of the keeper's.
+    No node is involved."""
+    if not acc:
+        raise Fail("no accumulation boxes to merge")
+    if not is_int(height) or height < 0:
+        raise Fail("bad build height")
+    if not is_int(fee) or fee < NODE_MIN_FEE:
+        raise Fail(f"the fee must be at least the node's minimum, {coins(NODE_MIN_FEE)}")
+    if fee > FEE_CAP:
+        raise Fail(f"the fee must be at most {coins(FEE_CAP)}")
+    ids = [b["boxId"] for b in acc] + ([keeper["boxId"]] if keeper else [])
+    if len(set(ids)) != len(ids):
+        raise Fail("a box is listed twice")
+    for b in acc:
+        check_id(b["boxId"])
+        if b["ergoTree"] != tree:
+            raise Fail(f"box {b['boxId'][:12]} is not at the accumulation script")
+        if b["assets"]:
+            raise Fail(f"box {b['boxId'][:12]} holds tokens; refusing, since they would be lost")
+        if b["additionalRegisters"]:
+            raise Fail(f"box {b['boxId'][:12]} carries registers; this tool merges only boxes without")
+        if not is_int(b["value"]) or b["value"] <= 0:
+            raise Fail(f"box {b['boxId'][:12]} has a bad value")
+        if not is_int(b["creationHeight"]) or b["creationHeight"] > height - COOLDOWN:
+            raise Fail(f"box {b['boxId'][:12]} is too young to merge in the next block")
+    n_el = sum(1 for b in acc if b["value"] >= FEE_ELIGIBLE_MIN)
+    ceiling = fee_ceiling(n_el)
+    taken = min(fee, ceiling)
+    total = sum(b["value"] for b in acc)
+    outputs = [out_box(total - taken, tree, height)]
+    inputs = list(acc)
+    change = None
+    if keeper is None:
+        if taken < fee:
+            raise Fail(f"the merge may give at most {coins(ceiling)} to the miner ({n_el} boxes of at least "
+                       f"0.025 YOLO) and the fee is {coins(fee)}: add a box of your own with --own-box "
+                       "(signed by the node wallet), or merge more boxes")
+    else:
+        check_id(keeper["boxId"])
+        if not is_p2pk(keeper["ergoTree"]):
+            raise Fail("the keeper box is not at a plain public key address (P2PK)")
+        if keeper["assets"]:
+            raise Fail("the keeper box holds tokens; refusing, since they would be lost")
+        if keeper["ergoTree"] == tree:
+            raise Fail("the keeper box is at the accumulation script")
+        change = keeper["value"] - (fee - taken)
+        if change < MIN_BOX:
+            raise Fail(f"the keeper box must hold at least {coins(fee - taken + MIN_BOX)}")
+        inputs.append(keeper)
+        outputs.append(out_box(change, keeper["ergoTree"], height))
+    outputs.append(out_box(fee, MINER_FEE_TREE, height))
+    tx = {"inputs": [{"boxId": b["boxId"], "extension": {}} for b in inputs], "dataInputs": [], "outputs": outputs}
+    fig = audit(tx, inputs, tree)
+    return tx, fig
+
+
+def audit(tx, inputs, tree):
+    """Work out the figures of a merge from the transaction and its input boxes, and refuse
+    anything that is not the verified layout. Used on every built and every signed merge."""
+    ids = [i["boxId"] for i in tx["inputs"]]
+    if ids != [b["boxId"] for b in inputs]:
+        raise Fail("the inputs do not match the boxes given")
+    if tx.get("dataInputs"):
+        raise Fail("the merge has data inputs")
+    acc = [b for b in inputs if b["ergoTree"] == tree]
+    other = [b for b in inputs if b["ergoTree"] != tree]
+    if not acc or len(other) > 1 or any(not is_p2pk(b["ergoTree"]) for b in other):
+        raise Fail("the inputs are not accumulation boxes and at most one plain key box")
+    if inputs[:len(acc)] != acc:
+        raise Fail("the keeper box must come after the accumulation boxes")
+    for b in inputs:
+        if b["assets"]:
+            raise Fail(f"input {b['boxId'][:12]} holds tokens; refusing, since they would be lost")
+    outs = tx["outputs"]
+    want = 3 if other else 2
+    if len(outs) != want:
+        raise Fail(f"the merge must have {want} outputs")
+    o0, fee_o = outs[0], outs[-1]
+    if o0["ergoTree"] != tree:
+        raise Fail("output 0 is not at the accumulation script")
+    if fee_o["ergoTree"] != MINER_FEE_TREE or sum(1 for o in outs if o["ergoTree"] == MINER_FEE_TREE) != 1:
+        raise Fail("the merge must have exactly one miner fee output, the last")
+    if other and outs[1]["ergoTree"] != other[0]["ergoTree"]:
+        raise Fail("output 1 is not the keeper's change")
+    for k, o in enumerate(outs):
+        if not is_int(o["value"]) or o["value"] <= 0:
+            raise Fail(f"output {k} has a bad value")
+        if o["assets"] or o["additionalRegisters"]:
+            raise Fail(f"output {k} carries tokens or registers")
+        if o["value"] < min_value(o):
+            raise Fail(f"output {k} holds less than the node's minimum box value")
+    heights = {o["creationHeight"] for o in outs}
+    if len(heights) != 1:
+        raise Fail("the outputs are not all dated with the build height")
+    height = heights.pop()
+    total_in = sum(b["value"] for b in inputs)
+    total_out = sum(o["value"] for o in outs)
+    if total_in != total_out:
+        raise Fail(f"inputs {total_in} and outputs {total_out} do not balance")
+    acc_sum = sum(b["value"] for b in acc)
+    n_el = sum(1 for b in acc if b["value"] >= FEE_ELIGIBLE_MIN)
+    ceiling = fee_ceiling(n_el)
+    taken = acc_sum - o0["value"]
+    fee = fee_o["value"]
+    if taken < 0 or taken > ceiling or fee < taken:
+        raise Fail(f"output 0 is {coins(taken)} short of the boxes merged; the contract allows {coins(ceiling)}")
+    if fee < NODE_MIN_FEE:
+        raise Fail(f"the fee {coins(fee)} is below the node's minimum, {coins(NODE_MIN_FEE)}")
+    if fee > FEE_CAP:
+        raise Fail(f"the fee {coins(fee)} is above {coins(FEE_CAP)}")
+    change = outs[1]["value"] if other else None
+    size = tx_size(tx, [0] * len(acc) + [P2PK_PROOF_BYTES] * len(other))
+    if size > SIZE_LIMIT:
+        raise Fail(f"the merge is {size:,} bytes, above the relay limit of {SIZE_LIMIT:,}")
+    return {"boxes": len(acc), "eligible": n_el, "dust": len(acc) - n_el, "total_in": acc_sum,
+            "merged": o0["value"], "fee": fee, "taken": taken, "ceiling": ceiling,
+            "keeper_in": other[0]["value"] if other else None, "keeper_pays": fee - taken if other else 0,
+            "keeper_change": change, "size": size, "height": height, "last_height": height + OUT_WINDOW,
+            "keeper_tree": other[0]["ergoTree"] if other else None}
+
+
+def cost_line(n):
+    if not COST_TABLE:
+        return "not measured yet (no merge has been measured on a private chain; --max-boxes is provisional)"
+    if n in COST_TABLE:
+        return f"ESTIMATE {COST_TABLE[n]:,} (measured for {n} boxes on a private chain; relay limit 1,000,000)"
+    above = sorted(k for k in COST_TABLE if k > n)
+    if above:
+        return f"ESTIMATE at most about {COST_TABLE[above[0]]:,} (measured for {above[0]} boxes; relay limit 1,000,000)"
+    return f"not measured for {n} boxes (the largest measured merge is {max(COST_TABLE)} boxes)"
+
+
+# ---------------------------------------------------------------- keeper box
+
+def pool_spent_at(node, tree):
+    spent, _ = pool_view(pool_txs(node, tree), tree, set())
+    return spent
+
+
+def pick_keeper_box(node, need, wanted=None, acc_tree=None):
+    """A wallet box of the keeper that pays `need` and gets the rest back: at a plain public key
+    address (P2PK), no tokens, not spent in the pool, holding at least need + MIN_BOX."""
+    def usable(b):
+        return (is_p2pk(b["ergoTree"]) and not b["assets"] and b["ergoTree"] != acc_tree
+                and b["value"] >= need + MIN_BOX)
+
+    if wanted:
+        b = node.box(wanted)
+        if not b:
+            raise Fail(f"box {wanted[:12]} is not unspent on this node")
+        if not is_p2pk(b["ergoTree"]):
+            raise Fail("the keeper box is not at a plain public key address (P2PK); choose a box that is")
+        if b["assets"]:
+            raise Fail("the keeper box holds tokens; choose a box with none")
+        if b["value"] < need + MIN_BOX:
+            raise Fail(f"the keeper box must hold at least {coins(need + MIN_BOX)}")
+        if b["boxId"] in pool_spent_at(node, b["ergoTree"]):
+            raise Fail("the keeper box is already spent by a transaction in the pool")
+        return b
+    cands, offset, page = [], 0, 500
+    while True:
+        items = node.call(f"/wallet/boxes/unspent?minConfirmations=1&minInclusionHeight=0&limit={page}&offset={offset}")
+        for item in items:
+            b = item["box"]
+            if usable(b):
+                cands.append(b)
+        if len(items) < page:
+            break
+        offset += page
+    cands.sort(key=lambda b: (b["value"], b["boxId"]))
+    spent_by_tree = {}
+    for c in cands:
+        t = c["ergoTree"]
+        if t not in spent_by_tree:
+            spent_by_tree[t] = pool_spent_at(node, t)
+        if c["boxId"] in spent_by_tree[t]:
+            continue
+        try:
+            b = node.box(c["boxId"])
+        except Fail:
+            continue
+        if b and usable(b):
+            return b
+    raise Fail(f"the node wallet has no confirmed P2PK box of at least {coins(need + MIN_BOX)} without tokens "
+               "that the pool does not already spend")
+
+
+# ---------------------------------------------------------------- one run
+
+def plan(node, fund, tree, a):
+    """Read the node, choose, build. Returns {"stop": [lines]} when there is nothing to do, or
+    the plan: tx, input boxes, figures, summary lines."""
+    tip = node.height()
+    scanned, stopped = scan_boxes(node, tree, a.scan_limit)
+    scan_note = (f"read {len(scanned):,} boxes at the script" +
+                 (f"; the scan stopped at --scan-limit {a.scan_limit:,}, boxes after them were not looked at"
+                  if stopped else " (all of them)"))
+    ids = [b["boxId"] for b in scanned if isinstance(b.get("boxId"), str) and ID_RE.fullmatch(b["boxId"])]
+    present = present_boxes(node, ids)
+    spent, merges = pool_view(pool_txs(node, tree), tree, set(ids))
+    if merges:
+        lines = [f"{NAMES[fund]}: a merge of this fund is already in the node's pool; nothing built."]
+        for m in merges:
+            ch = (m.get("outputs") or [{}])[0].get("creationHeight")
+            mid = m.get("id", "?")
+            if is_int(ch) and tip + 1 > ch + OUT_WINDOW:
+                lines.append(f"  {mid}: outputs dated {ch}; its window closed at height {ch + OUT_WINDOW} (chain at "
+                             f"{tip}). It will never be mined: treat it as refused somewhere, and once it has left "
+                             "the pool rebuild with --own-box.")
+            elif is_int(ch):
+                lines.append(f"  {mid}: can be mined up to height {ch + OUT_WINDOW} (chain at {tip}).")
+            else:
+                lines.append(f"  {mid}")
+        return {"stop": lines}
+    sel = select(scanned, present, spent, tree, tip, a.reserve, a.reserve_min_nano, a.max_boxes, a.own_box)
+    left_lines = [f"  left out          {len(v):,} {k}" for k, v in sel["left"].items() if v]
+    tok = sel["left"]["holding tokens (can never be merged)"]
+    if tok:
+        left_lines.append("  boxes with tokens " + ", ".join(t[:16] + "..." for t in tok[:5]) + (" and more" if len(tok) > 5 else ""))
+    chosen = sel["chosen"]
+    head = f"{NAMES[fund]} accumulation, chain at height {tip}:"
+    short = "; ".join(f"{len(v):,} {k}" for k, v in sel["left"].items() if v) or "none"
+    if not chosen:
+        return {"stop": [f"{head} nothing qualifies to merge in the next block; nothing built "
+                         f"({scan_note}; left out: {short})."]}
+    oldest = min(b["creationHeight"] for b in chosen)
+    near_rent = oldest + RENT_AGE - a.rent_margin <= tip + 1
+    if sel["eligible"] < a.min_boxes and not a.allow_small and not near_rent:
+        return {"stop": [f"{head} only {sel['eligible']} box(es) of at least 0.025 YOLO qualify, below "
+                         f"--min-boxes {a.min_boxes}; nothing built ({sel['dust']} dust; {scan_note}; "
+                         f"left out: {short}). A smaller merge needs --allow-small."]}
+    keeper = None
+    if a.own_box:
+        taken = min(a.fee_nano, fee_ceiling(sel["eligible"]))
+        keeper = pick_keeper_box(node, a.fee_nano - taken, a.own_box_id, tree)
+    tx, fig = build_merge(chosen, tree, tip, a.fee_nano, keeper)
+    lines = summary(node, fund, tree, fig, sel, a, near_rent, oldest)
+    lines += left_lines + [f"  scan              {scan_note}"]
+    urgent = [b for b in sel["over_cap"] if b["creationHeight"] + RENT_AGE - a.rent_margin <= tip + 1]
+    if urgent:
+        lines.append(f"  WARNING           {len(urgent)} qualifying box(es) left over the cap are within "
+                     f"{a.rent_margin:,} blocks of the storage rent age; run again after this merge")
+    return {"tx": tx, "inputs": chosen + ([keeper] if keeper else []), "fig": fig, "sel": sel, "lines": lines,
+            "keeper": keeper, "tip": tip}
+
+
+def summary(node, fund, tree, f, sel, a, near_rent, oldest):
+    lay = "B, with a box of the keeper's own, signed by the node wallet" if f["keeper_in"] is not None \
+        else "A, accumulation boxes only, sent unsigned"
+    L = [f"{NAMES[fund]} accumulation: MERGE (layout {lay})",
+         f"  boxes in          {f['boxes']} ({f['eligible']} of at least 0.025 YOLO, {f['dust']} dust)",
+         f"  total in          {coins(f['total_in'])}",
+         f"  merged box        {coins(f['merged'])} to {node.address_of(tree)} (output 0; no tokens, no registers)",
+         f"  miner fee         {coins(f['fee'])} to the miner fee script (one output, no tokens)",
+         f"  taken from fund   {coins(f['taken'])}; the contract's ceiling here is {coins(f['ceiling'])}"
+         + (f" ({f['eligible'] - 1} x 0.0005)" if f["eligible"] > 1 else " (fewer than two boxes of at least 0.025 YOLO)")]
+    if f["keeper_in"] is not None:
+        L.append(f"  keeper box        {coins(f['keeper_in'])} from {node.address_of(f['keeper_tree'])}: pays "
+                 f"{coins(f['keeper_pays'])}, gets back {coins(f['keeper_change'])} (output 1)")
+    else:
+        L.append("  keeper box        none")
+    L.append(f"  size              {f['size']:,} bytes, computed (relay limit {SIZE_LIMIT:,})"
+             + ("; the keeper's signature counted at 56 bytes" if f["keeper_in"] is not None else ""))
+    L.append(f"  cost              {cost_line(f['boxes'])}")
+    L.append(f"  built at height   {f['height']}; every output dated {f['height']}; it can be mined at heights "
+             f"{f['height'] + 1} to {f['last_height']}")
+    if sel["eligible"] < a.min_boxes:
+        why = (f"the oldest box (created at {oldest}) is within {a.rent_margin:,} blocks of the storage rent age"
+               if near_rent else "--allow-small")
+        L.append(f"  small merge       {sel['eligible']} box(es) of at least 0.025 YOLO, below --min-boxes "
+                 f"{a.min_boxes}: built because of {why}")
+    return L
+
+
+def same_merge(p, q):
+    return ([i["boxId"] for i in p["tx"]["inputs"]] == [i["boxId"] for i in q["tx"]["inputs"]]
+            and [(o["value"], o["ergoTree"]) for o in p["tx"]["outputs"]]
+            == [(o["value"], o["ergoTree"]) for o in q["tx"]["outputs"]])
+
+
+def unsigned_for_send(tx):
+    """Layout A as POST /transactions takes it: every input with an empty proof."""
+    return {"inputs": [{"boxId": i["boxId"], "spendingProof": {"proofBytes": "", "extension": {}}} for i in tx["inputs"]],
+            "dataInputs": [], "outputs": [dict(o) for o in tx["outputs"]]}
+
+
+def same_transaction(built, signed):
+    """The signed transaction must be the one built: same inputs in the same order, no data
+    inputs, identical outputs."""
+    if not isinstance(signed, dict):
+        raise Fail("the wallet returned no transaction")
+    if [i.get("boxId") for i in signed.get("inputs") or []] != [i["boxId"] for i in built["inputs"]]:
+        raise Fail("the signed transaction has different inputs from the one built; not sent")
+    if signed.get("dataInputs"):
+        raise Fail("the signed transaction has data inputs; not sent")
+    so, bo = signed.get("outputs") or [], built["outputs"]
+    keys = ("value", "ergoTree", "creationHeight", "assets", "additionalRegisters")
+    if len(so) != len(bo) or any({k: s.get(k) for k in keys} != {k: b[k] for k in keys} for s, b in zip(so, bo)):
+        raise Fail("the signed transaction has different outputs from the one built; not sent")
+
+
+def confirm(lines, a, verb):
+    print("\n".join(lines))
+    if a.yes:
+        return
+    if not sys.stdin.isatty():
+        raise Fail(f"refusing to {verb} without confirmation; rerun with --yes after reading the summary")
+    if input(f"\nType YES to {verb}: ").strip() != "YES":
+        raise Fail("stopped")
+
+
+def run(node, a):
+    tree = accumulation_tree(node, a.fund)
+    p = plan(node, a.fund, tree, a)
+    if "stop" in p:
+        print("\n".join(p["stop"]))
+        return
+    if p["keeper"] is None:
+        # Layout A: the node's own check of the unsigned merge (scripts, relay cost). It returns
+        # only the id and does not apply the node's minimum fee, which audit() checks.
+        txid = node.call("/transactions/check", unsigned_for_send(p["tx"]))
+        p["lines"].append(f"  node check        accepted by this node's check (id {txid})")
+    else:
+        p["lines"].append("  node check        after signing (the wallet must sign the keeper box first)")
+    if not a.send:
+        print("\n".join(p["lines"]))
+        print("\ndry run: nothing sent. Add --send to send it.")
+        return
+    confirm(p["lines"], a, "send this merge")
+    for _ in range(3):
+        tip = node.height()
+        left = p["fig"]["last_height"] - tip
+        if left >= 2:
+            break
+        print(f"\nonly {max(left, 0)} block(s) of the merge's window left (chain at {tip}); building it again")
+        q = plan(node, a.fund, tree, a)
+        if "stop" in q:
+            print("\n".join(q["stop"]))
+            return
+        if not same_merge(p, q):
+            confirm(q["lines"], a, "send this rebuilt merge")
+        p = q
+    else:
+        raise Fail("the chain moved too fast to send the merge within its window; run again")
+    tx = p["tx"]
+    if p["keeper"] is None:
+        signed = unsigned_for_send(tx)
+    else:
+        raws = [node.raw(i["boxId"]) for i in tx["inputs"]]
+        signed = node.call("/wallet/transaction/sign", {"tx": tx, "inputsRaw": raws, "dataInputsRaw": []})
+        same_transaction(tx, signed)
+        audit({"inputs": signed["inputs"], "dataInputs": signed.get("dataInputs") or [],
+               "outputs": [{k: o[k] for k in ("value", "ergoTree", "creationHeight", "assets", "additionalRegisters")}
+                           for o in signed["outputs"]]}, p["inputs"], tree)
+    checked = node.call("/transactions/check", signed)
+    sent = node.call("/transactions", signed)
+    f = p["fig"]
+    print(f"\nsent: {sent}")
+    if checked != sent:
+        print(f"keeper: WARNING: the node's check gave id {checked} and the send gave {sent}", file=sys.stderr)
+    print(f"it must be mined by height {f['last_height']} (outputs dated {f['height']}).")
+    print("If it is not in a block by then, treat it as refused somewhere: its boxes may be refused by the miner that "
+          "met it. Once it has left the pool, rebuild it with a signed box of your own: "
+          f"keeper.py {a.fund} --own-box --send --api-key-file FILE")
+
+
+def parser():
+    ap = argparse.ArgumentParser(prog="keeper.py", description=__doc__.split("\n\n")[0],
+                                 epilog="Defaults for --fee, --own-box and --max-boxes are provisional: the fee per "
+                                        "merge and whether the keeper always brings its own box are the operator's "
+                                        "decisions, and --max-boxes 50 stands until a merge's cost is measured on a "
+                                        "private chain. See the module docstring for the whole rule.")
+    ap.add_argument("fund", choices=["treasury", "lp"], help="which fund's accumulation boxes to merge")
+    ap.add_argument("--node", default="http://127.0.0.1:9153", help="the node's API address (default %(default)s)")
+    ap.add_argument("--api-key-file", help="file holding the node API key; needed only with --own-box")
+    ap.add_argument("--fee", default="0.001", help="the whole miner fee in YOLO (default 0.001, the node's minimum). "
+                    "The merge gives at most the contract's ceiling; a keeper box pays the rest")
+    ap.add_argument("--own-box", action="store_true", help="add a box of the node wallet (plain key, no tokens), "
+                    "signed by the wallet (layout B). Off by default (layout A, unsigned)")
+    ap.add_argument("--own-box-id", metavar="BOXID", help="the wallet box to add (implies --own-box; default: the "
+                    "smallest usable one)")
+    ap.add_argument("--max-boxes", type=int, default=50, help="most accumulation boxes in one merge (default 50; "
+                    "PROVISIONAL until a merge's cost is measured on a private chain)")
+    ap.add_argument("--min-boxes", type=int, default=3, help="build only when at least this many boxes of at least "
+                    "0.025 YOLO qualify (default 3: the fewest that pay the 0.001 fee)")
+    ap.add_argument("--allow-small", action="store_true", help="merge even when fewer than --min-boxes qualify "
+                    "(needs --own-box when the merge cannot pay the fee)")
+    ap.add_argument("--rent-margin", type=int, default=20160, help="build a small merge anyway when the oldest box "
+                    "chosen is within this many blocks of the one-year rent age (default 20160, one week)")
+    ap.add_argument("--reserve", type=int, default=FUNDSIGN_MAX_BOXES, help="leave the first this many boxes that "
+                    "`fundsign.py forward` would take (default 50, its --max-boxes)")
+    ap.add_argument("--reserve-min-box", default=FUNDSIGN_MIN_BOX, help="the --min-box the signers forward with "
+                    "(default 0.01, fundsign.py's default)")
+    ap.add_argument("--scan-limit", type=int, default=5000, help="read at most this many boxes at the script "
+                    "(default 5000; the address gains 2,880 a day)")
+    ap.add_argument("--send", action="store_true", help="send after a typed YES (default: dry run)")
+    ap.add_argument("--yes", action="store_true", help="with --send: do not ask (unattended runs)")
+    return ap
+
+
+def check_args(a):
+    """Validate the options before any node call; fills fee_nano and reserve_min_nano."""
+    a.fee_nano = to_nano(a.fee)
+    a.reserve_min_nano = to_nano(a.reserve_min_box)
+    if a.fee_nano < NODE_MIN_FEE:
+        raise Fail(f"--fee must be at least the node's minimum, {coins(NODE_MIN_FEE)}")
+    if a.fee_nano > FEE_CAP:
+        raise Fail(f"--fee must be at most {coins(FEE_CAP)}")
+    for name in ("max_boxes", "min_boxes", "scan_limit"):
+        if getattr(a, name) < 1:
+            raise Fail(f"--{name.replace('_', '-')} must be at least 1")
+    for name in ("reserve", "rent_margin"):
+        if getattr(a, name) < 0:
+            raise Fail(f"--{name.replace('_', '-')} must not be negative")
+    if a.max_boxes < a.min_boxes and not a.allow_small:
+        raise Fail("--max-boxes is below --min-boxes, so nothing could ever be merged")
+    if a.own_box_id:
+        check_id(a.own_box_id)
+        a.own_box = True
+    if a.own_box and not a.api_key_file:
+        raise Fail("--own-box signs through the node wallet, which needs --api-key-file")
+    if a.yes and not a.send:
+        raise Fail("--yes is for --send only")
+    return a
+
+
+def main(argv=None):
+    a = parser().parse_args(argv)
+    try:
+        check_args(a)
+        run(Node(a.node, a.api_key_file), a)
+    except Fail as e:
+        print(f"keeper: {e}", file=sys.stderr)
+        return 1
+    except FileNotFoundError as e:
+        print(f"keeper: file not found: {e.filename}", file=sys.stderr)
+        return 1
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError) as e:
+        print(f"keeper: malformed node reply ({type(e).__name__}: {e})", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
