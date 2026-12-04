@@ -327,19 +327,26 @@ fn one_fund_per_merge() {
 }
 
 /// Cross-check of the tool itself: every merge `10-keeper/keeper.py` built in its
-/// own tests, evaluated here against the real trees. Set KEEPER_FIXTURE_TXT to a
-/// folder of line files (`H fund build_height name`, then `I value height tree`
-/// and `O value height tree` lines, no box with a token or a register). Without
-/// the variable the test does nothing.
+/// own tests, evaluated here against the real trees. The fixtures are line files
+/// (`H fund build_height name`, then `I value creationHeight ergoTree n_assets
+/// n_registers` per input and the same with `O` per output) written by the
+/// tool's tests, and run here with:
+///   KEEPER_FIXTURE_DIR=<dir> python3 -I test_keeper.py      (in 10-keeper)
+///   KEEPER_FIXTURE_TXT=<dir> cargo test --test keeper_merge_layout -- --ignored
+/// Only `.txt` files are read; every box must hold no token and no register.
+/// Each merge is evaluated at its build height (where the wallet signs), the next
+/// block, and the last block of its window.
 #[test]
+#[ignore = "needs KEEPER_FIXTURE_TXT: line fixtures written by 10-keeper/test_keeper.py"]
 fn merges_built_by_the_tool_satisfy_the_contract() {
     let dir = match std::env::var("KEEPER_FIXTURE_TXT") {
         Ok(d) => d,
-        Err(_) => { eprintln!("KEEPER_FIXTURE_TXT not set: no tool-built merges checked"); return; }
+        Err(_) => panic!("KEEPER_FIXTURE_TXT not set: run KEEPER_FIXTURE_DIR=<dir> python3 -I test_keeper.py in 10-keeper first"),
     };
     let fee_tree = load_tree(MINER_FEE_HEX);
     let mut checked = 0;
-    let mut names: Vec<_> = std::fs::read_dir(&dir).expect("fixture folder").map(|e| e.unwrap().path()).collect();
+    let mut names: Vec<_> = std::fs::read_dir(&dir).expect("fixture folder").map(|e| e.unwrap().path())
+        .filter(|p| p.extension().map_or(false, |e| e == "txt")).collect();
     names.sort();
     for path in names {
         let text = std::fs::read_to_string(&path).unwrap();
@@ -352,6 +359,11 @@ fn merges_built_by_the_tool_satisfy_the_contract() {
         let (mut ins, mut outs) = (vec![], vec![]);
         for l in lines {
             let p: Vec<&str> = l.split(' ').collect();
+            assert_eq!(p.len(), 6, "{name}: line {l:?} is not `tag value height tree n_assets n_registers`");
+            let n_assets: usize = p[4].parse().unwrap();
+            let n_regs: usize = p[5].parse().unwrap();
+            assert_eq!(n_assets, 0, "{name}: a box with tokens ({l:?})");
+            assert_eq!(n_regs, 0, "{name}: a box with registers ({l:?})");
             let b = plain(&load_tree(p[3]), p[1].parse().unwrap(), p[2].parse().unwrap());
             match p[0] { "I" => ins.push(b), "O" => outs.push(b), t => panic!("line tag {t}") }
         }
@@ -381,8 +393,8 @@ fn merges_built_by_the_tool_satisfy_the_contract() {
         }
         assert!(outs.iter().all(|b| b.creation_height == h), "{name}: every output dated at the build height");
         // The contract itself, on every accumulation input, across the window.
-        for mined in [h + 1, h + 10] {
-            assert!(all_true(&tree, &ins, &outs, mined), "{name}: mined at build height + {}", mined - h);
+        for mined in [h, h + 1, h + 10] {
+            assert!(all_true(&tree, &ins, &outs, mined), "{name}: evaluated at build height + {}", mined - h);
         }
         assert!(any_refused(&tree, &ins, &outs, h + 11), "{name}: refused past the window");
         checked += 1;

@@ -5,10 +5,16 @@ Run from this directory:
   python3 -I test_keeper.py -v
 
 With KEEPER_FIXTURE_DIR set, every distinct merge the tests build is also written there as one
-JSON file ({"name", "fund", "build_height", "inputs", "outputs"}), for a cross-check against the
-compiled contracts. Without it nothing is written.
+JSON file ({"name", "fund", "build_height", "inputs", "outputs"}) and, beside it, one line file
+for the Rust harness (`H fund build_height name`, then `I value creationHeight ergoTree
+n_assets n_registers` per input and the same with `O` per output), for a cross-check against
+the compiled contracts:
+  KEEPER_FIXTURE_DIR=<dir> python3 -I test_keeper.py
+  KEEPER_FIXTURE_TXT=<dir> cargo test --test keeper_merge_layout -- --ignored
+Without it nothing is written.
 """
-import argparse, builtins, contextlib, copy, hashlib, importlib.util, io, json, os, re, sys, tempfile, unittest
+import argparse, atexit, builtins, contextlib, copy, hashlib, importlib.util, io, json, os, re, shutil, stat, sys
+import tempfile, unittest
 import urllib.error
 
 sys.dont_write_bytecode = True     # leave no __pycache__ beside keeper.py or fundsign.py
@@ -41,6 +47,7 @@ OLD = 1_000
 
 
 def bid(name):
+    """An arbitrary 32-byte id (transaction ids, block ids). Box ids come from bx()."""
     return hashlib.sha256(name.encode()).hexdigest()
 
 
@@ -48,10 +55,30 @@ def enc_bytes(b):
     return "0e" + kp.vlq(len(b)).hex() + b.hex()
 
 
-def bx(name, value, tree, ch=OLD, assets=None, regs=None):
-    return {"boxId": bid(name), "value": value, "ergoTree": tree, "creationHeight": ch,
-            "assets": assets or [], "additionalRegisters": regs or {},
-            "transactionId": bid("tx" + name), "index": 0}
+def raw_of(b):
+    """The box serialized as the node's /utxo/byIdBinary gives it: value, script, creation
+    height, tokens, registers, transaction id, output index. Its blake2b256 is the box id."""
+    out = kp.vlq(b["value"]) + bytes.fromhex(b["ergoTree"]) + kp.vlq(b["creationHeight"])
+    out += bytes([len(b["assets"])]) + b"".join(bytes.fromhex(t["tokenId"]) + kp.vlq(t["amount"]) for t in b["assets"])
+    regs = b["additionalRegisters"]
+    out += bytes([len(regs)]) + b"".join(bytes.fromhex(regs[k]) for k in sorted(regs))
+    return out + bytes.fromhex(b["transactionId"]) + kp.vlq(b["index"])
+
+
+def bx(name, value, tree, ch=OLD, assets=None, regs=None, index=0):
+    b = {"value": value, "ergoTree": tree, "creationHeight": ch, "assets": assets or [],
+         "additionalRegisters": regs or {}, "transactionId": bid("tx" + name), "index": index}
+    b["boxId"] = kp.b2b(raw_of(b)).hex()
+    return b
+
+
+_STATE_ROOT = tempfile.mkdtemp(prefix="keeper-test-state-")
+atexit.register(shutil.rmtree, _STATE_ROOT, True)
+
+
+def state_path():
+    """A fresh state file path (the file does not exist yet)."""
+    return os.path.join(tempfile.mkdtemp(dir=_STATE_ROOT), "state.json")
 
 
 def shares(fund, values, ch0=OLD, prefix="S"):
@@ -82,6 +109,13 @@ def write_fixture(name, fund, height, tx, inputs):
     safe = re.sub(r"[^A-Za-z0-9_.-]", "_", name)
     with open(os.path.join(FIX_DIR, f"{safe}-{h[:8]}.json"), "w") as f:
         json.dump(doc, f, indent=1)
+    lines = [f"H {fund} {height} {safe}-{h[:8]}"]
+    for tag, boxes in (("I", doc["inputs"]), ("O", doc["outputs"])):
+        for b in boxes:
+            lines.append(f"{tag} {b['value']} {b['creationHeight']} {b['ergoTree']} {len(b['assets'])} "
+                         f"{len(b['additionalRegisters'])}")
+    with open(os.path.join(FIX_DIR, f"{safe}-{h[:8]}.txt"), "w") as f:
+        f.write("\n".join(lines) + "\n")
 
 
 def fund_of(tree):
@@ -120,7 +154,7 @@ def check_merge(tc, tx, inputs, tree, height, name=None, write=True):
     tc.assertGreaterEqual(fee_outs[0]["value"], short, "the fee output covers what O0 is short")
     tc.assertGreaterEqual(fee_outs[0]["value"], MIN_FEE)
     for b in acc:
-        tc.assertGreater(height + 1, b["creationHeight"] + CD, "old enough at height + 1")
+        tc.assertGreater(height, b["creationHeight"] + CD, "old enough at the build height, where the wallet signs")
     tc.assertLessEqual(kp.tx_size(tx, [0] * len(acc) + [56] * len(other)), kp.SIZE_LIMIT)
     if write:
         write_fixture(name or tc.id().rsplit(".", 1)[-1] + f"-{fund_of(tree)}-{'B' if other else 'A'}{len(acc)}",
@@ -131,10 +165,12 @@ def check_merge(tc, tx, inputs, tree, height, name=None, write=True):
 
 class MockNode(kp.Node):
     """Answers the node API paths keeper.py uses, from in-memory boxes and pool transactions.
-    Like the real node, /utxo/withPool/byIds returns a box a pool transaction spends."""
+    Like the real node, /utxo/withPool/byIds returns a box a pool transaction spends, and
+    /wallet/transaction/sign evaluates every input at HEIGHT = the tip: an accumulation input
+    with creationHeight + COOLDOWN >= tip, or output 0 dated above the tip, makes it refuse."""
 
     def __init__(self, boxes, tip=TIP, pool=(), wallet=(), coinbase=None, genesis_regs=None, tips=None,
-                 on_sign=None, check_fails=None):
+                 on_sign=None, check_fails=None, headers_lag=0):
         self.url, self.key = "http://127.0.0.1:9", ""
         self.boxes = {b["boxId"]: copy.deepcopy(b) for b in list(boxes) + list(wallet)}
         self.index = [copy.deepcopy(b) for b in boxes]            # the extra index, ascending
@@ -148,6 +184,7 @@ class MockNode(kp.Node):
                         bx("gT", 100 * N, "00", 0, [{"tokenId": "aa" * 32, "amount": 1}]),
                         bx("gL", 100 * N, "00", 0, [{"tokenId": "bb" * 32, "amount": 1}])]
         self.on_sign, self.check_fails = on_sign, check_fails
+        self.headers_lag, self.raw_override = headers_lag, {}
         self.calls, self.posts = [], []
 
     def height(self):
@@ -163,7 +200,7 @@ class MockNode(kp.Node):
         if path == "/info":
             if self.tips:
                 self.tip = self.tips.pop(0)
-            return {"fullHeight": self.tip}
+            return {"fullHeight": self.tip, "headersHeight": self.tip + self.headers_lag}
         if path == "/utxo/genesis":
             return copy.deepcopy(self.genesis)
         if base.startswith("/blocks/at/"):
@@ -191,8 +228,10 @@ class MockNode(kp.Node):
                 return copy.deepcopy(self.boxes[tail])
             raise kp.Fail("mock: box not found")
         if base.startswith("/utxo/byIdBinary/"):
+            if tail in self.raw_override:
+                return {"boxId": tail, "bytes": self.raw_override[tail]}
             if tail in self.boxes:
-                return {"bytes": "ff" + tail}
+                return {"boxId": tail, "bytes": raw_of(self.boxes[tail]).hex()}
             raise kp.Fail("mock: box not found")
         if base.startswith("/utils/ergoTreeToAddress/"):
             return {"address": "ADDR" + tail[:12]}
@@ -201,6 +240,12 @@ class MockNode(kp.Node):
             return [{"box": copy.deepcopy(self.boxes[i])} for i in self.wallet if i in self.boxes][off:off + lim]
         if base == "/wallet/transaction/sign":
             tx = data["tx"]
+            for i in tx["inputs"]:
+                b = self.boxes[i["boxId"]]
+                if b["ergoTree"] in (TACC, LACC) and b["creationHeight"] + CD >= self.tip:
+                    raise kp.Fail("node refused /wallet/transaction/sign: HTTP 400: Script reduced to false")
+            if tx["outputs"][0]["creationHeight"] > self.tip:
+                raise kp.Fail("node refused /wallet/transaction/sign: HTTP 400: Script reduced to false")
             signed = {"id": bid("signed"),
                       "inputs": [{"boxId": i["boxId"], "spendingProof": {
                           "proofBytes": "aa" * 56 if self.boxes[i["boxId"]]["ergoTree"].startswith("0008cd") else "",
@@ -254,6 +299,20 @@ def pool_tx(name, spends, outputs):
     return {"id": bid(name), "inputs": [{"boxId": b["boxId"], "spendingProof": {"proofBytes": "", "extension": {}}}
                                         for b in spends],
             "dataInputs": [], "outputs": [dict(o, boxId=bid(name + str(k))) for k, o in enumerate(outputs)]}
+
+
+def main_with(node, argv, stdin=None):
+    """kp.main against the mock: (exit code, stdout, stderr)."""
+    saved_node, saved_stdin = kp.Node, sys.stdin
+    kp.Node = lambda url, key_file=None: node
+    sys.stdin = stdin if stdin is not None else io.StringIO()
+    out, err = io.StringIO(), io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = kp.main(argv)
+    finally:
+        kp.Node, sys.stdin = saved_node, saved_stdin
+    return code, out.getvalue(), err.getvalue()
 
 
 # ---------------------------------------------------------------- helpers
@@ -347,15 +406,16 @@ class TreeDerivation(unittest.TestCase):
 
 # ---------------------------------------------------------------- selection
 
-def sel_of(boxes, tip=TIP, pool_spent=(), reserve=0, max_boxes=50, keeper=False, tree=TACC):
+def sel_of(boxes, tip=TIP, pool_spent=(), reserve=0, max_boxes=50, keeper=False, tree=TACC, rent_margin=20160):
     present = {b["boxId"]: b for b in boxes}
-    return kp.select(boxes, present, set(pool_spent), tree, tip, reserve, 10_000_000, max_boxes, keeper)
+    return kp.select(boxes, present, set(pool_spent), tree, tip, reserve, 10_000_000, max_boxes, keeper, rent_margin)
 
 
 class Selection(unittest.TestCase):
     def test_eligible_first_oldest_first_dust_into_room(self):
         boxes = [bx("a", 3 * N, TACC, 900), bx("b", ELIG - 1, TACC, 100), bx("c", 3 * N, TACC, 500),
                  bx("d", 3 * N, TACC, 500), bx("e", ELIG, TACC, 700), bx("f", 1, TACC, 50)]
+        bid = dict(zip("abcdef", (b["boxId"] for b in boxes))).get
         s = sel_of(boxes)
         self.assertEqual([b["boxId"] for b in s["chosen"]],
                          [bid(x) for x in ("c", "d", "e", "a", "f", "b")])   # ties keep index order
@@ -369,16 +429,21 @@ class Selection(unittest.TestCase):
         self.assertEqual(len(s["left"]["dust with no room left"]), 2)
 
     def test_age_edge_at_tip_plus_one(self):
-        ok = bx("ok", 3 * N, TACC, TIP - CD)            # 20,161 old at TIP + 1
-        young = bx("young", 3 * N, TACC, TIP - CD + 1)  # 20,160 old at TIP + 1: not yet
-        s = sel_of([ok, young])
-        self.assertEqual([b["boxId"] for b in s["chosen"]], [ok["boxId"]])
-        self.assertEqual(s["left"]["too young"], [young["boxId"]])
-        s = sel_of([ok, young], tip=TIP + 1)
-        self.assertEqual(len(s["chosen"]), 2)
-        with self.assertRaisesRegex(kp.Fail, "too young"):
-            kp.build_merge(shares("treasury", [3 * N] * 2) + [young], TACC, TIP, MIN_FEE)
-        kp.build_merge(shares("treasury", [3 * N] * 2) + [ok], TACC, TIP, MIN_FEE)
+        # The wallet signs at HEIGHT = TIP, so a box must be old enough there already:
+        # creationHeight <= TIP - 20161. A box at TIP - 20160 would pass only in the next block.
+        ok = bx("ok", 3 * N, TACC, TIP - CD - 1)        # 20,161 old at TIP
+        edge = bx("edge", 3 * N, TACC, TIP - CD)        # 20,160 old at TIP: not yet
+        kb = bx("K", N, KEEPER, TIP - 5)
+        for keeper in (False, True):                    # both layouts
+            s = sel_of([ok, edge], keeper=keeper)
+            self.assertEqual([b["boxId"] for b in s["chosen"]], [ok["boxId"]], keeper)
+            self.assertEqual(s["left"]["too young"], [edge["boxId"]], keeper)
+            s = sel_of([ok, edge], tip=TIP + 1, keeper=keeper)
+            self.assertEqual(len(s["chosen"]), 2, keeper)
+            k = kb if keeper else None
+            with self.assertRaisesRegex(kp.Fail, "too young"):
+                kp.build_merge(shares("treasury", [3 * N] * 2) + [edge], TACC, TIP, MIN_FEE, k)
+            kp.build_merge(shares("treasury", [3 * N] * 2) + [ok], TACC, TIP, MIN_FEE, k)
 
     def test_tokens_registers_dust(self):
         tok = bx("tok", 3 * N, TACC, assets=[{"tokenId": "55" * 32, "amount": 9}])
@@ -395,7 +460,7 @@ class Selection(unittest.TestCase):
         lp = bx("lpbox", 3 * N, LACC)
         good = shares("treasury", [3 * N] * 3)
         present = {b["boxId"]: b for b in good[1:] + [lp]}
-        s = kp.select([lp] + good, present, set(), TACC, TIP, 0, 10_000_000, 50, False)
+        s = kp.select([lp] + good, present, set(), TACC, TIP, 0, 10_000_000, 50, False, 20160)
         self.assertEqual(s["left"]["at another script"], [lp["boxId"]])
         self.assertEqual(s["left"]["no longer unspent"], [good[0]["boxId"]])
         self.assertEqual(len(s["chosen"]), 2)
@@ -458,6 +523,43 @@ class Selection(unittest.TestCase):
         s = sel_of(boxes, reserve=50)
         self.assertEqual(s["left"]["reserved for the signers' next forward"], [b["boxId"] for b in theirs])
         self.assertEqual(len(theirs), 50)
+        # Near the storage rent age (boxes r0..r6 within the margin at tip + 1): the reserved ones
+        # among them may be merged, yet the reserve is still the same 50 that fundsign takes.
+        margin = 20160
+        tip = OLD + 6 + kp.RENT_AGE - margin - 1
+        s = sel_of(boxes, reserve=50, tip=tip, rent_margin=margin)
+        theirs_ids = [b["boxId"] for b in theirs]
+        near = [b["boxId"] for b in boxes[:7]]
+        near_reserved = [x for x in theirs_ids if x in near]
+        self.assertEqual(len(near_reserved), 5)          # r3 holds a token, r5 is below 0.01: not reserved
+        left_reserved = s["left"]["reserved for the signers' next forward"]
+        self.assertEqual(left_reserved, [x for x in theirs_ids if x not in near])
+        self.assertEqual(len(left_reserved) + len(near_reserved), len(theirs))
+        chosen = [b["boxId"] for b in s["chosen"]]
+        # r2 carries registers: it goes through the normal rule and is left for that
+        self.assertEqual(s["left"]["carrying registers"][0], boxes[2]["boxId"])
+        for x in near_reserved:
+            if x != boxes[2]["boxId"]:
+                self.assertIn(x, chosen)
+        self.assertEqual(chosen[:4], [boxes[i]["boxId"] for i in (0, 1, 4, 6)])
+
+    def test_reserved_boxes_near_the_rent_age_are_merged(self):
+        margin = 20160
+        boxes = shares("treasury", [3 * N] * 8)              # creation heights OLD .. OLD + 7
+        tip = OLD + 1 + kp.RENT_AGE - margin - 1             # OLD and OLD + 1 are within the margin at tip + 1
+        s = sel_of(boxes, reserve=4, tip=tip, rent_margin=margin)
+        self.assertEqual(s["left"]["reserved for the signers' next forward"], [b["boxId"] for b in boxes[2:4]])
+        self.assertEqual([b["boxId"] for b in s["chosen"]], [b["boxId"] for b in boxes[:2] + boxes[4:]])
+        # one block earlier none is near: all four reserved boxes are left
+        s = sel_of(boxes, reserve=4, tip=tip - 2, rent_margin=margin)
+        self.assertEqual(s["left"]["reserved for the signers' next forward"], [b["boxId"] for b in boxes[:4]])
+        # through a whole run: the reserved old box is merged
+        node = MockNode(boxes, tip=tip)
+        out, err = run(node, "treasury", "--reserve", "4")
+        self.assertIsNone(err, out)
+        tx = [d for p, d in node.posts if p == "/transactions/check"][0]
+        self.assertEqual([i["boxId"] for i in tx["inputs"]], [b["boxId"] for b in boxes[:2] + boxes[4:]])
+        self.assertIn("left out          2 reserved", out)
 
 
 # ---------------------------------------------------------------- fee, ceiling and layouts (the pure builder)
@@ -535,6 +637,11 @@ class Builder(unittest.TestCase):
             kp.build_merge([dict(acc[0], additionalRegisters={"R4": "0e0100"})] + acc[1:], TACC, TIP, MIN_FEE)
         with self.assertRaisesRegex(kp.Fail, "plain public key"):
             kp.build_merge(acc, TACC, TIP, MIN_FEE, bx("P", N, P2S, TIP - 5))
+        with self.assertRaisesRegex(kp.Fail, "keeper box carries registers"):
+            kp.build_merge(acc, TACC, TIP, MIN_FEE, bx("KR", N, KEEPER, TIP - 5, regs={"R4": "0e0100"}))
+        tx, _ = kp.build_merge(acc, TACC, TIP, MIN_FEE, self.k())
+        with self.assertRaisesRegex(kp.Fail, "keeper box .* carries registers"):
+            kp.audit(tx, acc + [dict(self.k(), additionalRegisters={"R4": "0e0100"})], TACC)
         with self.assertRaisesRegex(kp.Fail, "must hold at least"):    # two boxes: pays 0.0005, change 0.0005
             kp.build_merge(acc[:2], TACC, TIP, MIN_FEE, self.k(MIN_FEE))
         kp.build_merge(acc[:2], TACC, TIP, MIN_FEE, self.k(MIN_FEE + PER))   # change exactly 0.001: allowed
@@ -637,7 +744,7 @@ class Runs(unittest.TestCase):
         # build at TIP; after YES the chain is at TIP + 9: one block left, so it is built again
         boxes = acc_boxes("lp", 5)
         node = MockNode(boxes, tips=[TIP, TIP, TIP + 9, TIP + 9, TIP + 9])
-        out, err = run(node, "lp", "--send", "--yes", "--reserve", "0")
+        out, err = run(node, "lp", "--send", "--yes", "--reserve", "0", "--state-file", state_path())
         self.assertIsNone(err, out)
         self.assertIn("building it again", out)
         sent = node.sent()
@@ -646,7 +753,7 @@ class Runs(unittest.TestCase):
         self.assertIn(f"it must be mined by height {TIP + 19}", out)
         # two blocks left: sent as built
         node = MockNode(boxes, tips=[TIP, TIP, TIP + 8])
-        out, err = run(node, "lp", "--send", "--yes", "--reserve", "0")
+        out, err = run(node, "lp", "--send", "--yes", "--reserve", "0", "--state-file", state_path())
         self.assertIsNone(err, out)
         self.assertNotIn("building it again", out)
         self.assertTrue(all(o["creationHeight"] == TIP for o in node.sent()[0]["outputs"]))
@@ -654,7 +761,7 @@ class Runs(unittest.TestCase):
     def test_rebuild_with_a_changed_batch_asks_again(self):
         boxes = acc_boxes("treasury", 5)
         node = MockNode(boxes, tips=[TIP, TIP, TIP + 10, TIP + 10, TIP + 10])
-        young = bx("late", 3 * N, TACC, TIP + 10 - CD)          # qualifies only from the rebuild height
+        young = bx("late", 3 * N, TACC, TIP + 9 - CD)           # qualifies only from the rebuild height
         node.boxes[young["boxId"]] = young
         node.index.append(young)
         out, err = run(node, "treasury", "--send", "--reserve", "0", stdin_tty=True, answers=["YES", "no"])
@@ -727,7 +834,7 @@ class Runs(unittest.TestCase):
         boxes = acc_boxes("treasury", 6)
         fwd = pool_tx("forward", [bx("fundbox", 100 * N, "00"), boxes[1]], [kp.out_box(103 * N, "00", TIP)])
         node = MockNode(boxes, pool=[fwd])
-        node.boxes[bid("fundbox")] = bx("fundbox", 100 * N, "00")
+        node.boxes[fwd["inputs"][0]["boxId"]] = bx("fundbox", 100 * N, "00")
         out, err = run(node, "treasury", "--reserve", "0")
         self.assertIsNone(err, out)
         tx = [d for p, d in node.posts if p == "/transactions/check"][0]
@@ -740,7 +847,7 @@ class Runs(unittest.TestCase):
         merge = pool_tx("merge", boxes[:3], [kp.out_box(9 * N - MIN_FEE, LACC, TIP - 2),
                                               kp.out_box(MIN_FEE, kp.MINER_FEE_TREE, TIP - 2)])
         node = MockNode(boxes, pool=[merge])
-        out, err = run(node, "lp", "--reserve", "0", "--send", "--yes")
+        out, err = run(node, "lp", "--reserve", "0", "--send", "--yes", "--state-file", state_path())
         self.assertIsNone(err, out)
         self.assertIn("a merge of this fund is already in the node's pool", out)
         self.assertIn(f"can be mined up to height {TIP + 8}", out)
@@ -753,13 +860,37 @@ class Runs(unittest.TestCase):
         out, err = run(node, "lp", "--reserve", "0")
         self.assertIsNone(err, out)
         self.assertIn("MERGE", out)
-        # a stale one: its window has closed
+        # a stale one: its window has closed. An error (exit 1), not a quiet stop
         merge = pool_tx("stale", boxes[:3], [kp.out_box(9 * N - MIN_FEE, LACC, TIP - 11),
                                               kp.out_box(MIN_FEE, kp.MINER_FEE_TREE, TIP - 11)])
+        node = MockNode(boxes, pool=[merge])
+        out, err = run(node, "lp", "--reserve", "0", "--send", "--yes", "--state-file", state_path())
+        self.assertIsInstance(err, kp.Fail)
+        self.assertIn("It will never be mined", str(err))
+        self.assertIn("--own-box", str(err))
+        self.assertNotIn("its keeper box", str(err))
+        self.assertEqual(self.built(node), [])
+        code, _, e = main_with(MockNode(boxes, pool=[merge]), ["lp", "--reserve", "0"])
+        self.assertEqual(code, 1)
+        self.assertIn("It will never be mined", e)
+        # window closing exactly: outputs dated TIP - 10 can still go in block TIP... but not TIP + 1
+        merge = pool_tx("edge", boxes[:3], [kp.out_box(9 * N - MIN_FEE, LACC, TIP - 10),
+                                             kp.out_box(MIN_FEE, kp.MINER_FEE_TREE, TIP - 10)])
         out, err = run(MockNode(boxes, pool=[merge]), "lp", "--reserve", "0")
-        self.assertIsNone(err)
-        self.assertIn("It will never be mined", out)
-        self.assertIn("--own-box", out)
+        self.assertRegex(str(err), "It will never be mined")
+        merge = pool_tx("live", boxes[:3], [kp.out_box(9 * N - MIN_FEE, LACC, TIP - 9),
+                                             kp.out_box(MIN_FEE, kp.MINER_FEE_TREE, TIP - 9)])
+        out, err = run(MockNode(boxes, pool=[merge]), "lp", "--reserve", "0")
+        self.assertIsNone(err, out)
+        self.assertIn(f"can be mined up to height {TIP + 1}", out)
+        # a stale layout B merge: its keeper box is named, with the advice to use another
+        kb = bx("Kstale", N, KEEPER, TIP - 50)
+        merge = pool_tx("staleB", boxes[:3] + [kb], [kp.out_box(9 * N - MIN_FEE, LACC, TIP - 11), kp.out_box(N, KEEPER, TIP - 11),
+                                                     kp.out_box(MIN_FEE, kp.MINER_FEE_TREE, TIP - 11)])
+        node = MockNode(boxes, pool=[merge], wallet=[kb])
+        out, err = run(node, "lp", "--reserve", "0")
+        self.assertIn(f"its keeper box {kb['boxId']}", str(err))
+        self.assertIn("--own-box-id", str(err))
 
     def test_pool_scan_is_bounded(self):
         boxes = acc_boxes("treasury", 4)
@@ -767,19 +898,86 @@ class Runs(unittest.TestCase):
         out, err = run(MockNode(boxes, pool=many), "treasury", "--reserve", "0")
         self.assertRegex(str(err), "cannot check which boxes they spend")
 
+    def pages(self, node):
+        return [c for c in node.calls if c.startswith("/blockchain/box/unspent/byErgoTree")]
+
     def test_scan_is_paged_and_bounded(self):
-        boxes = acc_boxes("treasury", 1200)
-        node = MockNode(boxes)
+        # nothing qualifies in the first 1,100 boxes: the scan pages up to --scan-limit and stops there,
+        # and since no merge is built that is an error naming --scan-limit
+        young = acc_boxes("treasury", 1200, ch0=TIP - 100, prefix="Y")
+        node = MockNode(young + acc_boxes("treasury", 5))
         out, err = run(node, "treasury", "--reserve", "0", "--scan-limit", "1100")
-        self.assertIsNone(err, out)
-        pages = [c for c in node.calls if c.startswith("/blockchain/box/unspent/byErgoTree")]
+        self.assertIsInstance(err, kp.Fail)
+        pages = self.pages(node)
         self.assertEqual(len(pages), 3)
-        self.assertTrue(all("limit=500" in c or "limit=100" in c for c in pages))
-        self.assertIn("the scan stopped at --scan-limit 1,100", out)
-        node = MockNode(boxes)
+        self.assertEqual(["limit=500" in c for c in pages], [True, True, False])
+        self.assertIn("limit=100", pages[2])
+        self.assertIn("--scan-limit 1,100", str(err))
+        self.assertIn("read 1,100 boxes", str(err))
+        self.assertIn("1,100 too young", str(err))
+        self.assertIn("boxes after them were not looked at", str(err))
+        self.assertNotIn("nothing qualifies to merge", out + str(err))
+        self.assertEqual(self.built(node), [])
+        # the whole index read when it ends first
+        node = MockNode(young + acc_boxes("treasury", 10))
         out, err = run(node, "treasury", "--reserve", "0")
-        self.assertIn("read 1,200 boxes at the script (all of them)", out)
-        self.assertIn("left out          1,150 of at least 0.025 YOLO over the cap", out)
+        self.assertIsNone(err, out)
+        self.assertIn("read 1,210 boxes at the script (all of them)", out)
+        self.assertEqual(len(self.pages(node)), 3)
+        self.assertIn("boxes in          10", out)
+
+    def test_scan_stops_at_a_full_batch(self):
+        # a normal chain: the reserve, then qualifying boxes, then thousands of young ones.
+        # One page holds a full batch: nothing more is read.
+        boxes = (acc_boxes("treasury", 50, prefix="R") + acc_boxes("treasury", 60, ch0=2_000)
+                 + acc_boxes("treasury", 3000, ch0=TIP - 3000, prefix="Y"))
+        node = MockNode(boxes)
+        out, err = run(node, "treasury")
+        self.assertIsNone(err, out)
+        self.assertEqual(len(self.pages(node)), 1)
+        self.assertEqual(sum(1 for c in node.calls if c == "/utxo/withPool/byIds"), 1)
+        self.assertIn("read 500 boxes at the script; stopped once a full batch was found; boxes after them were not "
+                      "looked at", out)
+        self.assertIn("boxes in          50 (50 of at least 0.025 YOLO", out)
+        self.assertIn("left out          50 reserved", out)
+        # the size cap fills a batch as well: one box of at least 0.025 YOLO left over it
+        many = acc_boxes("treasury", 3000, ch0=1, prefix="M")          # about 2,890 fit under 98,304 bytes
+        node = MockNode(many + acc_boxes("treasury", 600, ch0=TIP - 3000, prefix="Y"))
+        out, err = run(node, "treasury", "--reserve", "0", "--max-boxes", "100000")
+        self.assertIsNone(err, out)
+        self.assertIn("read 3,000 boxes at the script; stopped once a full batch was found", out)
+        self.assertEqual(len(self.pages(node)), 6)
+        self.assertIn("of at least 0.025 YOLO over the cap", out)
+
+    def test_scan_past_a_front_of_boxes_that_never_merge(self):
+        # 5,100 token boxes, or 5,100 clean dust boxes, in front: the old fixed count of 5,000
+        # reported "nothing qualifies" with exit 0. The scan now reads on and finds the shares.
+        tok = [bx(f"T{i}", 3 * N, TACC, OLD, assets=[{"tokenId": "55" * 32, "amount": 1}]) for i in range(5100)]
+        dust = [bx(f"D{i}", 5_000_000, TACC, OLD) for i in range(5100)]   # below the reserve's 0.01
+        for front, label in ((tok, "5,100 holding tokens"), (dust, "dust with no room left")):
+            shares_ = acc_boxes("treasury", 60, ch0=2_000)
+            node = MockNode(front + shares_)
+            code, out, err = main_with(node, ["treasury"])
+            self.assertEqual((code, err), (0, ""), out)
+            self.assertIn("MERGE", out)
+            self.assertIn("read 5,160 boxes at the script (all of them)", out)
+            self.assertIn(label, out)
+            tx = [d for p, d in node.posts if p == "/transactions/check"][0]
+            ids = [i["boxId"] for i in tx["inputs"]]
+            self.assertEqual(ids[:10], [b["boxId"] for b in shares_[50:]])   # the first 50 shares are reserved
+        # a small --scan-limit that cuts before any qualifying box: exit 1, naming --scan-limit
+        node = MockNode(tok[:600] + acc_boxes("treasury", 10))
+        code, out, err = main_with(node, ["treasury", "--reserve", "0", "--scan-limit", "500"])
+        self.assertEqual(code, 1)
+        self.assertIn("--scan-limit 500", err)
+        self.assertIn("500 holding tokens", err)
+        self.assertNotIn("nothing qualifies to merge", out)
+        # cut with too few: below --min-boxes among the boxes read is an error too
+        node = MockNode(acc_boxes("treasury", 2) + tok[:600] + acc_boxes("treasury", 10, prefix="Z"))
+        code, out, err = main_with(node, ["treasury", "--reserve", "0", "--scan-limit", "500"])
+        self.assertEqual(code, 1)
+        self.assertIn("only 2 box(es)", err)
+        self.assertIn("--scan-limit 500", err)
 
     def test_tokens_are_reported_and_left(self):
         tok = bx("tok", 3 * N, TACC, assets=[{"tokenId": "55" * 32, "amount": 1}])
@@ -792,9 +990,33 @@ class Runs(unittest.TestCase):
         tx = [d for p, d in node.posts if p == "/transactions/check"][0]
         self.assertNotIn(tok["boxId"], [i["boxId"] for i in tx["inputs"]])
 
+    def test_node_behind_its_headers_builds_nothing(self):
+        boxes = acc_boxes("treasury", 5)
+        node = MockNode(boxes, headers_lag=1)              # one block behind: allowed
+        out, err = run(node, "treasury", "--reserve", "0")
+        self.assertIsNone(err, out)
+        self.assertIn("MERGE", out)
+        node = MockNode(boxes, headers_lag=2)              # two: still catching up
+        out, err = run(node, "treasury", "--reserve", "0")
+        self.assertRegex(str(err), f"still catching up \\(full height {TIP}, headers {TIP + 2}\\)")
+        self.assertEqual(self.built(node), [])
+        # the re-read after YES checks it too (TIP + 8: two blocks of the window left, so no rebuild)
+        node = MockNode(boxes, tips=[TIP, TIP, TIP + 8])
+        orig = node.call
+
+        def lagging(path, data=None):
+            r = orig(path, data)
+            if path == "/info" and node.tip == TIP + 8:
+                r["headersHeight"] = TIP + 12
+            return r
+        node.call = lagging
+        out, err = run(node, "treasury", "--reserve", "0", "--send", "--yes", "--state-file", state_path())
+        self.assertRegex(str(err), "still catching up")
+        self.assertEqual(node.sent(), [])
+
     def test_node_check_failure_is_an_error(self):
         node = MockNode(acc_boxes("treasury", 3), check_fails="Scripts of all transaction inputs should pass verification")
-        out, err = run(node, "treasury", "--reserve", "0", "--send", "--yes")
+        out, err = run(node, "treasury", "--reserve", "0", "--send", "--yes", "--state-file", state_path())
         self.assertRegex(str(err), "should pass verification")
         self.assertEqual(node.sent(), [])
 
@@ -808,10 +1030,14 @@ class SignedPath(unittest.TestCase):
 
     def test_signed_send(self):
         node, boxes, kb = self.setup()
-        out, err = run(node, "treasury", "--reserve", "0", "--own-box", "--api-key-file", "x", "--send", "--yes")
+        out, err = run(node, "treasury", "--reserve", "0", "--own-box", "--api-key-file", "x", "--send", "--yes",
+                       "--state-file", state_path())
         self.assertIsNone(err, out)
         sign = [d for p, d in node.posts if p == "/wallet/transaction/sign"][0]
-        self.assertEqual(sign["inputsRaw"], ["ff" + b["boxId"] for b in boxes + [kb]])
+        self.assertEqual(sign["inputsRaw"], [raw_of(b).hex() for b in boxes + [kb]])
+        self.assertIn(f"(box {kb['boxId']})", out)                  # the keeper box id in the summary
+        self.assertIn(f"its keeper box {kb['boxId']}", out)         # and in the advice after the send
+        self.assertIn(f"--own-box-id BOXID --send --api-key-file FILE (BOXID not {kb['boxId']})", out)
         self.assertEqual(sign["dataInputsRaw"], [])
         self.assertEqual([i["boxId"] for i in sign["tx"]["inputs"]], [b["boxId"] for b in boxes + [kb]])
         check_merge(self, sign["tx"], boxes + [kb], TACC, TIP, name="run-signed-treasury-B3")
@@ -830,7 +1056,8 @@ class SignedPath(unittest.TestCase):
         ]
         for t in tampers:
             node, _, _ = self.setup(on_sign=t)
-            out, err = run(node, "treasury", "--reserve", "0", "--own-box", "--api-key-file", "x", "--send", "--yes")
+            out, err = run(node, "treasury", "--reserve", "0", "--own-box", "--api-key-file", "x", "--send", "--yes",
+                           "--state-file", state_path())
             self.assertRegex(str(err), "not sent")
             self.assertEqual(node.sent(), [])
             self.assertNotIn("/transactions/check", node.calls)
@@ -845,9 +1072,16 @@ class SignedPath(unittest.TestCase):
         boxes = acc_boxes("treasury", 3)
         pending = pool_tx("wallet-spend", [spent], [kp.out_box(2 * N - MIN_FEE, KEEPER, TIP),
                                                     kp.out_box(MIN_FEE, kp.MINER_FEE_TREE, TIP)])
-        node = MockNode(boxes, wallet=[tokb, p2s, tiny, spent, good, big], pool=[pending])
+        regb = bx("KR", 2 * N, KEEPER, TIP - 5, regs={"R4": "0e0100"})      # smaller than good, but has a register
+        node = MockNode(boxes, wallet=[tokb, p2s, tiny, spent, regb, good, big], pool=[pending])
         b = kp.pick_keeper_box(node, 0)
         self.assertEqual(b["boxId"], good["boxId"])
+        with self.assertRaisesRegex(kp.Fail, "carries registers"):
+            kp.pick_keeper_box(node, 0, regb["boxId"])
+        # a bad sponsor is skipped, and refused when named
+        self.assertEqual(kp.pick_keeper_box(node, 0, bad={good["boxId"]})["boxId"], big["boxId"])
+        with self.assertRaisesRegex(kp.Fail, "not mined"):
+            kp.pick_keeper_box(node, 0, good["boxId"], bad={good["boxId"]})
         with self.assertRaisesRegex(kp.Fail, "holds tokens"):
             kp.pick_keeper_box(node, 0, tokb["boxId"])
         with self.assertRaisesRegex(kp.Fail, "plain public key"):
@@ -859,6 +1093,273 @@ class SignedPath(unittest.TestCase):
         out, err = run(node, "treasury", "--reserve", "0", "--own-box-id", big["boxId"], "--api-key-file", "x")
         self.assertIsNone(err, out)
         self.assertIn("keeper box        9 YOLO", out)
+        self.assertIn(f"(box {big['boxId']})", out)
+
+    def test_edge_box_left_out_and_the_sign_succeeds(self):
+        # layout B, youngest candidate exactly at TIP - 20160: it would pass in block TIP + 1 but
+        # not at HEIGHT = TIP, where the wallet signs. It is left out and the sign goes through.
+        boxes = acc_boxes("treasury", 3)
+        edge = bx("edge", 3 * N, TACC, TIP - CD)
+        kb = bx("K", 2 * N, KEEPER, TIP - 5)
+        node = MockNode(boxes + [edge], wallet=[kb])
+        out, err = run(node, "treasury", "--reserve", "0", "--own-box", "--api-key-file", "x", "--send", "--yes",
+                       "--state-file", state_path())
+        self.assertIsNone(err, out)
+        self.assertIn("left out          1 too young", out)
+        sign = [d for p, d in node.posts if p == "/wallet/transaction/sign"][0]
+        self.assertNotIn(edge["boxId"], [i["boxId"] for i in sign["tx"]["inputs"]])
+        self.assertEqual(len(node.sent()), 1)
+        # one block later the edge box is old enough at the signing height and goes in
+        node = MockNode(boxes + [edge], tip=TIP + 1, wallet=[kb])
+        out, err = run(node, "treasury", "--reserve", "0", "--own-box", "--api-key-file", "x", "--send", "--yes",
+                       "--state-file", state_path())
+        self.assertIsNone(err, out)
+        sign = [d for p, d in node.posts if p == "/wallet/transaction/sign"][0]
+        self.assertIn(edge["boxId"], [i["boxId"] for i in sign["tx"]["inputs"]])
+
+    def test_mock_signer_refuses_what_the_node_refuses(self):
+        # the mock's signer must bite, or the tests above prove nothing
+        boxes = acc_boxes("treasury", 3)
+        edge = bx("edge", 3 * N, TACC, TIP - CD)
+        kb = bx("K", 2 * N, KEEPER, TIP - 5)
+        node = MockNode(boxes + [edge], wallet=[kb])
+
+        def sign(tx):
+            return node.call("/wallet/transaction/sign", {"tx": tx, "inputsRaw": [], "dataInputsRaw": []})
+        # built one block ahead (the old rule), then re-dated to TIP: the edge box is in it
+        tx, _ = kp.build_merge(boxes + [edge], TACC, TIP + 1, MIN_FEE, kb)
+        for o in tx["outputs"]:
+            o["creationHeight"] = TIP
+        with self.assertRaisesRegex(kp.Fail, "HTTP 400: Script reduced to false"):
+            sign(tx)
+        # the same without the edge box signs
+        tx, _ = kp.build_merge(boxes, TACC, TIP, MIN_FEE, kb)
+        self.assertEqual(len(sign(tx)["inputs"]), 4)
+        # output 0 dated above the tip: refused
+        tx, _ = kp.build_merge(boxes, TACC, TIP + 1, MIN_FEE, kb)
+        with self.assertRaisesRegex(kp.Fail, "HTTP 400"):
+            sign(tx)
+
+    def test_raw_bytes_bound_to_the_box_checked(self):
+        b = bx("RB", 3 * N, TACC, OLD, index=2)
+        kp.check_raw(b, raw_of(b).hex())                            # a clean pass
+        kb = bx("RK", 2 * N, KEEPER, TIP - 5, index=300)          # a two-byte index
+        kp.check_raw(kb, raw_of(kb).hex())
+        # bytes that do not hash to the id
+        other = raw_of(dict(b, value=b["value"] + 1)).hex()
+        with self.assertRaisesRegex(kp.Fail, f"raw bytes of box {b['boxId']} do not hash to its id"):
+            kp.check_raw(b, other)
+        # a token in the bytes behind a clean JSON (the id is the hash of those bytes)
+        tok = dict(b, assets=[{"tokenId": "55" * 32, "amount": 1}])
+        raw_tok = raw_of(tok)
+        clean_json = dict(b, boxId=kp.b2b(raw_tok).hex())
+        with self.assertRaisesRegex(kp.Fail, "not the box checked"):
+            kp.check_raw(clean_json, raw_tok.hex())
+        # a register in the bytes behind a clean JSON
+        reg = raw_of(dict(b, additionalRegisters={"R4": "0e0100"}))
+        with self.assertRaisesRegex(kp.Fail, "not the box checked"):
+            kp.check_raw(dict(b, boxId=kp.b2b(reg).hex()), reg.hex())
+        # trailing bytes after the index, and a short transaction id
+        for raw in (raw_of(b) + b"\x00", raw_of(b)[:-2]):
+            with self.assertRaisesRegex(kp.Fail, "transaction id and an output index"):
+                kp.check_raw(dict(b, boxId=kp.b2b(raw).hex()), raw.hex())
+        # another output index than the JSON's
+        moved = dict(b, index=3)
+        with self.assertRaisesRegex(kp.Fail, "another transaction id or output index"):
+            kp.check_raw(dict(b, boxId=kp.b2b(raw_of(moved)).hex()), raw_of(moved).hex())
+        # in a run: one input's raw bytes swapped for a token-holding box's: nothing is signed
+        boxes = acc_boxes("treasury", 3)
+        node = MockNode(boxes, wallet=[kb])
+        node.raw_override[boxes[1]["boxId"]] = raw_of(dict(boxes[1], assets=[{"tokenId": "55" * 32, "amount": 1}])).hex()
+        out, err = run(node, "treasury", "--reserve", "0", "--own-box", "--api-key-file", "x", "--send", "--yes",
+                       "--state-file", state_path())
+        self.assertRegex(str(err), f"raw bytes of box {boxes[1]['boxId']} do not hash")
+        self.assertNotIn("/wallet/transaction/sign", node.calls)
+        self.assertEqual(node.sent(), [])
+
+
+class StateFile(unittest.TestCase):
+    """--state-file: what an unattended keeper remembers between runs."""
+
+    def load(self, path):
+        with open(path) as f:
+            return json.load(f)
+
+    def send(self, node, path, *extra):
+        return run(node, "treasury", "--reserve", "0", "--send", "--yes", "--state-file", path, *extra)
+
+    def test_state_written_after_a_send(self):
+        path = state_path()
+        boxes = acc_boxes("treasury", 5)
+        node = MockNode(boxes)
+        out, err = self.send(node, path)
+        self.assertIsNone(err, out)
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        self.assertEqual(os.listdir(os.path.dirname(path)), ["state.json"])       # no temporary file left
+        st = self.load(path)
+        self.assertEqual(set(st), {"version", "funds"})
+        self.assertEqual(st["version"], 1)
+        self.assertEqual(set(st["funds"]), {"treasury", "lp"})
+        self.assertEqual(st["funds"]["lp"], {"last": None, "suspect": [], "bad_sponsors": []})
+        self.assertEqual(st["funds"]["treasury"], {
+            "last": {"txid": bid("tx"), "inputs": [b["boxId"] for b in boxes], "keeper_box": None,
+                     "built_height": TIP, "last_height": TIP + 10},
+            "suspect": [], "bad_sponsors": []})
+
+    def test_inside_the_window_the_next_run_waits(self):
+        path = state_path()
+        node = MockNode(acc_boxes("treasury", 5))
+        self.assertIsNone(self.send(node, path)[1])
+        before = self.load(path)
+        for tip in (TIP + 1, TIP + 10):
+            node.tip = tip
+            n_calls = len(node.calls)
+            out, err = self.send(node, path)
+            self.assertIsNone(err, out)
+            self.assertEqual(out.strip(), f"Treasury: merge {bid('tx')} sent earlier can still be mined up to height "
+                                          f"{TIP + 10} (chain at {tip}); nothing built.")
+            later = node.calls[n_calls:]
+            self.assertNotIn("/transactions/check", later)
+            self.assertNotIn("/transactions", later)
+            self.assertFalse(any(c.startswith("/blockchain/box/unspent") for c in later), "nothing chosen")
+            self.assertEqual(len(node.sent()), 1)
+            self.assertEqual(self.load(path), before)
+        code, out, err = main_with(node, ["treasury", "--reserve", "0", "--send", "--yes", "--state-file", path])
+        self.assertEqual((code, err), (0, ""))
+
+    def test_not_mined_marks_suspects_and_needs_own_box(self):
+        path = state_path()
+        boxes = acc_boxes("treasury", 5)
+        node = MockNode(boxes)
+        self.assertIsNone(self.send(node, path)[1])
+        node.tip = TIP + 11                        # window closed; the inputs are still unspent
+        out, err = self.send(node, path)
+        self.assertIsInstance(err, kp.Fail)
+        self.assertIn(f"merge {bid('tx')} was not mined by height {TIP + 10}", out)
+        self.assertIn("5 box(es) of this batch were in a merge that was not mined", str(err))
+        self.assertIn("--own-box --api-key-file FILE", str(err))
+        self.assertEqual(len(node.sent()), 1)
+        st = self.load(path)["funds"]["treasury"]
+        self.assertEqual(st, {"last": None, "suspect": [b["boxId"] for b in boxes], "bad_sponsors": []})
+        # exit 1 through main as well, and the marks stay
+        code, _, e = main_with(node, ["treasury", "--reserve", "0", "--send", "--yes", "--state-file", path])
+        self.assertEqual(code, 1)
+        self.assertIn("not mined within its window", e)
+        # a batch with no marked box goes ahead in layout A
+        fresh = acc_boxes("treasury", 4, ch0=3_000, prefix="F")
+        node2 = MockNode(fresh)
+        out, err = self.send(node2, path)
+        self.assertIsNone(err, out)
+
+    def test_rebuild_with_own_box_avoids_the_recorded_sponsor(self):
+        path = state_path()
+        boxes = acc_boxes("treasury", 3)
+        k1, k2 = bx("K1", 2 * N, KEEPER, TIP - 5), bx("K2", 3 * N, KEEPER, TIP - 5)
+        node = MockNode(boxes, wallet=[k1, k2])
+        argv = ("--own-box", "--api-key-file", "x")
+        out, err = self.send(node, path, *argv)
+        self.assertIsNone(err, out)
+        self.assertEqual(self.load(path)["funds"]["treasury"]["last"]["keeper_box"], k1["boxId"])   # the smallest
+        node.tip = TIP + 11
+        out, err = self.send(node, path, *argv)
+        self.assertIsNone(err, out)
+        self.assertIn(f"its keeper box {k1['boxId']} is not used again", out)
+        signs = [d for p, d in node.posts if p == "/wallet/transaction/sign"]
+        self.assertEqual(len(signs), 2)
+        ins = [i["boxId"] for i in signs[1]["tx"]["inputs"]]
+        self.assertEqual(ins, [b["boxId"] for b in boxes] + [k2["boxId"]])
+        check_merge(self, signs[1]["tx"], boxes + [k2], TACC, TIP + 11, name="state-rebuild-treasury-B3")
+        st = self.load(path)["funds"]["treasury"]
+        self.assertEqual(st["bad_sponsors"], [k1["boxId"]])
+        self.assertEqual(st["suspect"], [b["boxId"] for b in boxes])
+        self.assertEqual(st["last"]["keeper_box"], k2["boxId"])
+        self.assertEqual(st["last"]["built_height"], TIP + 11)
+        # that one is not mined either: both sponsors are now refused, and naming one is refused
+        node.tip = TIP + 30
+        out, err = self.send(node, path, "--own-box-id", k1["boxId"], "--api-key-file", "x")
+        self.assertRegex(str(err), "was the keeper box of a merge that was not mined")
+        self.assertEqual(self.load(path)["funds"]["treasury"]["bad_sponsors"], [k1["boxId"], k2["boxId"]])
+        out, err = self.send(node, path, *argv)
+        self.assertRegex(str(err), "no confirmed P2PK box")
+        self.assertEqual(len(node.sent()), 2)
+
+    def test_mined_merge_is_forgotten(self):
+        path = state_path()
+        boxes = acc_boxes("treasury", 5)
+        node = MockNode(boxes)
+        self.assertIsNone(self.send(node, path)[1])
+        for b in boxes:                             # mined: its inputs are gone
+            del node.boxes[b["boxId"]]
+        more = acc_boxes("treasury", 4, ch0=3_000, prefix="F")
+        for b in more:
+            node.boxes[b["boxId"]] = b
+            node.index.append(b)
+        node.tip = TIP + 3                          # still inside the old merge's window
+        out, err = self.send(node, path)
+        self.assertIsNone(err, out)
+        self.assertEqual([i["boxId"] for i in node.sent()[1]["inputs"]], [b["boxId"] for b in more])
+        st = self.load(path)["funds"]["treasury"]
+        self.assertEqual(st["last"]["inputs"], [b["boxId"] for b in more])
+        self.assertEqual(st["suspect"], [])
+        # a dry run after a mined merge clears it too
+        path2 = state_path()
+        node = MockNode(boxes)
+        self.assertIsNone(self.send(node, path2)[1])
+        for b in boxes[:4]:
+            del node.boxes[b["boxId"]]
+        out, err = run(node, "treasury", "--reserve", "0", "--state-file", path2)
+        self.assertIsNone(err, out)
+        self.assertIn("can still be mined", out)     # one input still unspent and inside the window: waits
+        del node.boxes[boxes[4]["boxId"]]
+        out, err = run(node, "treasury", "--reserve", "0", "--state-file", path2)
+        self.assertIsNone(err, out)
+        self.assertIsNone(self.load(path2)["funds"]["treasury"]["last"])
+
+    def test_spent_suspects_are_pruned(self):
+        path = state_path()
+        boxes = acc_boxes("treasury", 4)
+        gone = bx("gone", 3 * N, TACC)
+        st = {"version": 1, "funds": {"treasury": {"last": None, "suspect": [gone["boxId"], boxes[0]["boxId"]],
+                                                   "bad_sponsors": []}}}
+        with open(path, "w") as f:
+            json.dump(st, f)
+        kb = bx("K", 2 * N, KEEPER, TIP - 5)
+        out, err = run(MockNode(boxes, wallet=[kb]), "treasury", "--reserve", "0", "--own-box", "--api-key-file", "x",
+                       "--state-file", path)
+        self.assertIsNone(err, out)
+        got = self.load(path)
+        self.assertEqual(got["funds"]["treasury"]["suspect"], [boxes[0]["boxId"]])
+        self.assertEqual(got["funds"]["lp"], {"last": None, "suspect": [], "bad_sponsors": []})
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+
+    def test_a_state_file_not_ours_is_an_error_and_left_alone(self):
+        boxes = acc_boxes("treasury", 5)
+        for body in ("{not json", "", "[]", '{"version": 2, "funds": {}}',
+                     '{"version": 1, "funds": {"treasury": {"last": null, "suspect": ["zz"], "bad_sponsors": []}}}',
+                     '{"version": 1, "funds": {"btc": {"last": null, "suspect": [], "bad_sponsors": []}}}',
+                     '{"version": 1, "funds": {"lp": {"last": {"txid": "x"}, "suspect": [], "bad_sponsors": []}}}'):
+            path = state_path()
+            with open(path, "w") as f:
+                f.write(body)
+            node = MockNode(boxes)
+            out, err = self.send(node, path)
+            self.assertIsInstance(err, kp.Fail, body)
+            self.assertRegex(str(err), "does not parse|is not this tool's", body)
+            self.assertIn("left as it is", str(err))
+            with open(path) as f:
+                self.assertEqual(f.read(), body)
+            self.assertEqual(node.sent(), [])
+            self.assertEqual(node.calls, [], "refused before any node call")
+        # a symbolic link is refused, and its target is not touched
+        target = state_path()
+        with open(target, "w") as f:
+            f.write("keep")
+        link = state_path()
+        os.symlink(target, link)
+        out, err = self.send(MockNode(boxes), link)
+        self.assertRegex(str(err), "symbolic link")
+        with open(target) as f:
+            self.assertEqual(f.read(), "keep")
 
 
 class Main(unittest.TestCase):
@@ -911,6 +1412,49 @@ class Main(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("without confirmation", err)
 
+    def test_min_boxes_below_three_needs_allow_small(self):
+        for k in ("1", "2"):
+            n = MockNode([])
+            code, out, err, made = self.main(n, ["lp", "--min-boxes", k])
+            self.assertEqual(code, 1)
+            self.assertIn("--min-boxes below 3 needs --allow-small", err)
+            self.assertEqual((n.calls, made), ([], []))
+        code, out, err, _ = self.main(MockNode(acc_boxes("treasury", 3)),
+                                      ["treasury", "--reserve", "0", "--min-boxes", "2", "--allow-small"])
+        self.assertEqual(code, 0, err)
+
+    def test_yes_needs_a_state_file(self):
+        n = MockNode(acc_boxes("treasury", 3))
+        code, out, err, made = self.main(n, ["treasury", "--reserve", "0", "--send", "--yes"])
+        self.assertEqual(code, 1)
+        self.assertIn("--yes needs --state-file", err)
+        self.assertIn("not sent again blindly", err)
+        self.assertEqual((n.calls, made), ([], []))
+
+    def test_end_of_input_at_the_question_is_one_line(self):
+        class Tty(io.StringIO):
+            def isatty(self):
+                return True
+        node = MockNode(acc_boxes("treasury", 3))
+        code, out, err = main_with(node, ["treasury", "--reserve", "0", "--send"], stdin=Tty(""))
+        self.assertEqual(code, 1)
+        self.assertEqual(err, "keeper: no answer (end of input); nothing sent\n")
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(node.sent(), [])
+
+    def test_other_io_errors_are_one_line(self):
+        import http.client
+        for exc in (PermissionError(13, "Permission denied"), http.client.IncompleteRead(b"x", 5)):
+            node = MockNode(acc_boxes("treasury", 3))
+
+            def boom(path, data=None, exc=exc):
+                raise exc
+            node.call = boom
+            code, out, err = main_with(node, ["treasury"])
+            self.assertEqual(code, 1)
+            self.assertTrue(err.startswith("keeper: "), err)
+            self.assertEqual(len(err.strip().splitlines()), 1, err)
+
     def test_malformed_reply_exit_1(self):
         node = MockNode([])
         node.genesis = [{"assets": [1]}, {}, {}]
@@ -922,8 +1466,11 @@ class Main(unittest.TestCase):
         h = kp.parser().format_help()
         self.assertIn("PROVISIONAL", h)
         d = kp.parser().parse_args(["treasury"])
-        self.assertEqual((d.fee, d.max_boxes, d.min_boxes, d.reserve, d.own_box, d.send, d.scan_limit),
-                         ("0.001", 50, 3, 50, False, False, 5000))
+        self.assertEqual((d.fee, d.max_boxes, d.min_boxes, d.reserve, d.own_box, d.send, d.scan_limit, d.state_file),
+                         ("0.001", 50, 3, 50, False, False, 100000, None))
+        self.assertIn("20,161 blocks before the current height", " ".join(h.split()))
+        self.assertIn("hard cap", h)
+        self.assertIn("--state-file", h)
 
 
 class FakeOpener:
@@ -1006,13 +1553,21 @@ class Fixtures(unittest.TestCase):
                 self.assertEqual(os.listdir(d), [])
                 FIX_DIR = d
                 write_fixture("w-test", "lp", TIP + 1, dict(tx, outputs=[dict(o, creationHeight=TIP + 1) for o in tx["outputs"]]), acc)
-                files = os.listdir(d)
-                self.assertEqual(len(files), 1)
+                files = sorted(os.listdir(d))
+                self.assertEqual(len(files), 2)
+                self.assertEqual([f.rsplit(".", 1)[1] for f in files], ["json", "txt"])
+                self.assertEqual(files[0][:-5], files[1][:-4])
                 with open(os.path.join(d, files[0])) as f:
                     doc = json.load(f)
                 self.assertEqual(set(doc), {"name", "fund", "build_height", "inputs", "outputs"})
                 self.assertEqual(set(doc["inputs"][0]), set(FIX_FIELDS_IN))
                 self.assertEqual(set(doc["outputs"][0]), set(FIX_FIELDS_OUT))
+                with open(os.path.join(d, files[1])) as f:
+                    lines = f.read().splitlines()
+                self.assertEqual(lines[0], f"H lp {TIP + 1} {files[1][:-4]}")
+                self.assertEqual(len(lines[0].split(" ")), 4)
+                self.assertEqual(lines[1:4], [f"I {b['value']} {b['creationHeight']} {LACC} 0 0" for b in acc])
+                self.assertEqual(lines[4:], [f"O {o['value']} {TIP + 1} {o['ergoTree']} 0 0" for o in tx["outputs"]])
             finally:
                 FIX_DIR = saved
                 _written.clear()
