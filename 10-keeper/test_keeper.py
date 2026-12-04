@@ -185,6 +185,7 @@ class MockNode(kp.Node):
                         bx("gL", 100 * N, "00", 0, [{"tokenId": "bb" * 32, "amount": 1}])]
         self.on_sign, self.check_fails = on_sign, check_fails
         self.headers_lag, self.raw_override = headers_lag, {}
+        self.send_fails, self.send_id = None, bid("tx")     # an exception POST /transactions raises; its id
         self.calls, self.posts = [], []
 
     def height(self):
@@ -261,11 +262,22 @@ class MockNode(kp.Node):
                 raise kp.Fail("node refused /transactions/check: HTTP 400: " + self.check_fails)
             return bid("tx")
         if base == "/transactions":
-            return bid("tx")
+            if self.send_fails:
+                raise self.send_fails
+            return self.send_id
         raise kp.Fail("mock: no route " + path)
 
     def sent(self):
         return [d for p, d in self.posts if p == "/transactions"]
+
+
+GENESIS_ID = MockNode([]).genesis[0]["boxId"]       # the chain a state file of these tests belongs to
+
+
+def page500(tc):
+    """Tests that count index pages were written for pages of 500 boxes."""
+    tc.addCleanup(setattr, kp, "SCAN_PAGE", kp.SCAN_PAGE)
+    kp.SCAN_PAGE = 500
 
 
 def args(*argv):
@@ -778,7 +790,8 @@ class Runs(unittest.TestCase):
         out, err = run(node, "treasury", "--reserve", "0")
         self.assertIsNone(err)
         self.assertEqual(len(out.strip().splitlines()), 1, out)
-        self.assertIn("nothing qualifies", out)
+        self.assertIn("nothing qualifies at the current height", out)
+        self.assertNotIn("next block", out)
         self.assertIn("30 too young", out)
         self.assertEqual(self.built(node), [])
         node = MockNode([])
@@ -904,38 +917,80 @@ class Runs(unittest.TestCase):
     def test_scan_is_paged_and_bounded(self):
         # nothing qualifies in the first 1,100 boxes: the scan pages up to --scan-limit and stops there,
         # and since no merge is built that is an error naming --scan-limit
+        page500(self)
         young = acc_boxes("treasury", 1200, ch0=TIP - 100, prefix="Y")
         node = MockNode(young + acc_boxes("treasury", 5))
         out, err = run(node, "treasury", "--reserve", "0", "--scan-limit", "1100")
         self.assertIsInstance(err, kp.Fail)
         pages = self.pages(node)
-        self.assertEqual(len(pages), 3)
-        self.assertEqual(["limit=500" in c for c in pages], [True, True, False])
-        self.assertIn("limit=100", pages[2])
+        self.assertEqual(len(pages), 4)                  # three pages, then one probe past the limit
+        self.assertEqual(["limit=500&" in c for c in pages], [True, True, False, False])
+        self.assertIn("limit=100&", pages[2])
+        self.assertIn("offset=1100&limit=1&", pages[3])
         self.assertIn("--scan-limit 1,100", str(err))
         self.assertIn("read 1,100 boxes", str(err))
         self.assertIn("1,100 too young", str(err))
         self.assertIn("boxes after them were not looked at", str(err))
-        self.assertNotIn("nothing qualifies to merge", out + str(err))
+        self.assertNotIn("nothing qualifies at the current height", out + str(err))
         self.assertEqual(self.built(node), [])
         # the whole index read when it ends first
         node = MockNode(young + acc_boxes("treasury", 10))
         out, err = run(node, "treasury", "--reserve", "0")
         self.assertIsNone(err, out)
-        self.assertIn("read 1,210 boxes at the script (all of them)", out)
+        self.assertIn("read 1,210 boxes at the script (to the end of the index)", out)
         self.assertEqual(len(self.pages(node)), 3)
         self.assertIn("boxes in          10", out)
+
+    def test_scan_limit_equal_to_the_index_is_not_a_cut(self):
+        # the last page is exactly full and the index ends there: a probe for the next position
+        # finds nothing, so this is the end of the index (exit 0), not a cut by --scan-limit
+        young = acc_boxes("treasury", 500, ch0=TIP - 100, prefix="Y")
+        node = MockNode(young)
+        code, out, err = main_with(node, ["treasury", "--reserve", "0", "--scan-limit", "500"])
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn("nothing qualifies at the current height", out)
+        self.assertIn("read 500 boxes at the script (to the end of the index)", out)
+        self.assertIn("offset=500&limit=1&", self.pages(node)[-1])
+        # one box more: the probe finds it, and that is a cut (exit 1)
+        node = MockNode(young + acc_boxes("treasury", 1, ch0=TIP - 100, prefix="Z"))
+        code, out, err = main_with(node, ["treasury", "--reserve", "0", "--scan-limit", "500"])
+        self.assertEqual(code, 1)
+        self.assertIn("--scan-limit 500", err)
+
+    def test_boxes_spent_while_later_pages_are_read_are_not_merged(self):
+        # page 1 holds five old boxes; two of them are spent while page 2 is read. The boxes
+        # chosen are checked once more after the scan, so the two are not in the merge.
+        page500(self)
+        old = acc_boxes("treasury", 5)
+        young = acc_boxes("treasury", 600, ch0=TIP - 100, prefix="Y")
+        node = MockNode(old + young)
+        orig = node.call
+
+        def spend_on_page_2(path, data=None):
+            if path.startswith("/blockchain/box/unspent/byErgoTree?offset=500&"):
+                for b in old[:2]:
+                    node.boxes.pop(b["boxId"], None)
+            return orig(path, data)
+        node.call = spend_on_page_2
+        out, err = run(node, "treasury", "--reserve", "0")
+        self.assertIsNone(err, out)
+        self.assertEqual(len(self.pages(node)), 2)
+        tx = [d for p, d in node.posts if p == "/transactions/check"][0]
+        self.assertEqual([i["boxId"] for i in tx["inputs"]], [b["boxId"] for b in old[2:]])
+        self.assertIn("left out          2 no longer unspent", out)
 
     def test_scan_stops_at_a_full_batch(self):
         # a normal chain: the reserve, then qualifying boxes, then thousands of young ones.
         # One page holds a full batch: nothing more is read.
+        page500(self)
         boxes = (acc_boxes("treasury", 50, prefix="R") + acc_boxes("treasury", 60, ch0=2_000)
                  + acc_boxes("treasury", 3000, ch0=TIP - 3000, prefix="Y"))
         node = MockNode(boxes)
         out, err = run(node, "treasury")
         self.assertIsNone(err, out)
         self.assertEqual(len(self.pages(node)), 1)
-        self.assertEqual(sum(1 for c in node.calls if c == "/utxo/withPool/byIds"), 1)
+        # one for the page, one for the boxes chosen, checked again after the scan
+        self.assertEqual(sum(1 for c in node.calls if c == "/utxo/withPool/byIds"), 2)
         self.assertIn("read 500 boxes at the script; stopped once a full batch was found; boxes after them were not "
                       "looked at", out)
         self.assertIn("boxes in          50 (50 of at least 0.025 YOLO", out)
@@ -960,7 +1015,8 @@ class Runs(unittest.TestCase):
             code, out, err = main_with(node, ["treasury"])
             self.assertEqual((code, err), (0, ""), out)
             self.assertIn("MERGE", out)
-            self.assertIn("read 5,160 boxes at the script (all of them)", out)
+            self.assertIn("read 5,160 boxes at the script (to the end of the index)", out)
+            self.assertEqual(len(self.pages(node)), 2)          # pages of 5,000 boxes: 5,000 then 160
             self.assertIn(label, out)
             tx = [d for p, d in node.posts if p == "/transactions/check"][0]
             ids = [i["boxId"] for i in tx["inputs"]]
@@ -971,7 +1027,7 @@ class Runs(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("--scan-limit 500", err)
         self.assertIn("500 holding tokens", err)
-        self.assertNotIn("nothing qualifies to merge", out)
+        self.assertNotIn("nothing qualifies at the current height", out)
         # cut with too few: below --min-boxes among the boxes read is an error too
         node = MockNode(acc_boxes("treasury", 2) + tok[:600] + acc_boxes("treasury", 10, prefix="Z"))
         code, out, err = main_with(node, ["treasury", "--reserve", "0", "--scan-limit", "500"])
@@ -1167,6 +1223,10 @@ class SignedPath(unittest.TestCase):
         moved = dict(b, index=3)
         with self.assertRaisesRegex(kp.Fail, "another transaction id or output index"):
             kp.check_raw(dict(b, boxId=kp.b2b(raw_of(moved)).hex()), raw_of(moved).hex())
+        # another transaction id than the JSON's (same output index; the id is the hash of those bytes)
+        raw_tx = raw_of(dict(b, transactionId=bid("another tx")))
+        with self.assertRaisesRegex(kp.Fail, "another transaction id"):
+            kp.check_raw(dict(b, boxId=kp.b2b(raw_tx).hex()), raw_tx.hex())
         # in a run: one input's raw bytes swapped for a token-holding box's: nothing is signed
         boxes = acc_boxes("treasury", 3)
         node = MockNode(boxes, wallet=[kb])
@@ -1195,10 +1255,12 @@ class StateFile(unittest.TestCase):
         out, err = self.send(node, path)
         self.assertIsNone(err, out)
         self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
-        self.assertEqual(os.listdir(os.path.dirname(path)), ["state.json"])       # no temporary file left
+        self.assertEqual(sorted(os.listdir(os.path.dirname(path))), ["state.json", "state.json.lock"])  # no temporary file
+        self.assertEqual(stat.S_IMODE(os.stat(path + ".lock").st_mode), 0o600)
         st = self.load(path)
-        self.assertEqual(set(st), {"version", "funds"})
+        self.assertEqual(set(st), {"version", "chain", "funds"})
         self.assertEqual(st["version"], 1)
+        self.assertEqual(st["chain"], GENESIS_ID)
         self.assertEqual(set(st["funds"]), {"treasury", "lp"})
         self.assertEqual(st["funds"]["lp"], {"last": None, "suspect": [], "bad_sponsors": []})
         self.assertEqual(st["funds"]["treasury"], {
@@ -1206,12 +1268,163 @@ class StateFile(unittest.TestCase):
                      "built_height": TIP, "last_height": TIP + 10},
             "suspect": [], "bad_sponsors": []})
 
+    def test_a_held_lock_stops_the_run_before_any_node_call(self):
+        path = state_path()
+        fd = os.open(path + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, fd)
+        kp.fcntl.flock(fd, kp.fcntl.LOCK_EX | kp.fcntl.LOCK_NB)      # another run holds it
+        node = MockNode(acc_boxes("treasury", 5))
+        out, err = self.send(node, path)
+        self.assertIsInstance(err, kp.Fail)
+        self.assertEqual(str(err), "another keeper run holds the state file; nothing done")
+        self.assertEqual(node.calls, [])
+        self.assertFalse(os.path.exists(path))
+        code, _, e = main_with(node, ["treasury", "--reserve", "0", "--send", "--yes", "--state-file", path])
+        self.assertEqual(code, 1)
+        self.assertIn("another keeper run holds the state file", e)
+        self.assertEqual(node.calls, [])
+        # released: the next run goes ahead, and the lock is released when it returns
+        kp.fcntl.flock(fd, kp.fcntl.LOCK_UN)
+        self.assertIsNone(self.send(node, path)[1])
+        kp.fcntl.flock(fd, kp.fcntl.LOCK_EX | kp.fcntl.LOCK_NB)
+
+    def test_record_written_before_the_send(self):
+        path = state_path()
+        boxes = acc_boxes("treasury", 5)
+        node = MockNode(boxes)
+        orig_call, orig_save = node.call, kp.save_state
+        seen = []
+
+        def call(p, data=None):
+            if p == "/transactions":
+                seen.append(self.load(path)["funds"]["treasury"]["last"])     # the file as the POST meets it
+            return orig_call(p, data)
+
+        def save(pth, st):
+            node.calls.append("save_state")
+            return orig_save(pth, st)
+        node.call = call
+        self.addCleanup(setattr, kp, "save_state", orig_save)
+        kp.save_state = save
+        out, err = self.send(node, path)
+        self.assertIsNone(err, out)
+        self.assertLess(node.calls.index("save_state"), node.calls.index("/transactions"))
+        want = {"txid": bid("tx"), "inputs": [b["boxId"] for b in boxes], "keeper_box": None,
+                "built_height": TIP, "last_height": TIP + 10}
+        self.assertEqual(seen, [want])
+        self.assertEqual(self.load(path)["funds"]["treasury"]["last"], want)
+        # the send gives another id than the check: that id is recorded
+        path = state_path()
+        node = MockNode(boxes)
+        node.send_id = bid("other id")
+        warn = io.StringIO()
+        with contextlib.redirect_stderr(warn):
+            out, err = self.send(node, path)
+        self.assertIsNone(err, out)
+        self.assertIn(f"the send gave {bid('other id')}", warn.getvalue())
+        self.assertEqual(self.load(path)["funds"]["treasury"]["last"]["txid"], bid("other id"))
+
+    def test_state_not_writable_sends_nothing(self):
+        if os.geteuid() == 0:
+            self.skipTest("root writes into a read-only directory")
+        path = state_path()
+        d = os.path.dirname(path)
+        open(path + ".lock", "w").close()                 # the lock file exists; the state file cannot be written
+        os.chmod(d, 0o500)
+        self.addCleanup(os.chmod, d, 0o700)
+        node = MockNode(acc_boxes("treasury", 5))
+        code, out, err = main_with(node, ["treasury", "--reserve", "0", "--send", "--yes", "--state-file", path])
+        self.assertEqual(code, 1)
+        self.assertIn("could not be written", err)
+        self.assertIn("nothing sent", err)
+        self.assertEqual(node.sent(), [])
+        self.assertNotIn("/transactions", node.calls)
+        self.assertFalse(os.path.exists(path))
+
+    def test_declined_send_drops_the_record(self):
+        path = state_path()
+        node = MockNode(acc_boxes("treasury", 5))
+        node.send_fails = kp.Declined("node refused /transactions: HTTP 400: Malformed transaction")
+        out, err = self.send(node, path)
+        self.assertIsInstance(err, kp.Declined)
+        self.assertEqual(len(node.sent()), 1)
+        self.assertIsNone(self.load(path)["funds"]["treasury"]["last"])
+
+    def test_send_without_answer_keeps_the_record(self):
+        path = state_path()
+        boxes = acc_boxes("treasury", 5)
+        node = MockNode(boxes)
+        node.send_fails = kp.Fail("cannot reach node at http://127.0.0.1:9: timed out")
+        out, err = self.send(node, path)
+        self.assertIsInstance(err, kp.Fail)
+        self.assertNotIsInstance(err, kp.Declined)
+        self.assertIn("outcome of the send is unknown", str(err))
+        self.assertIn(f"the record of merge {bid('tx')} was kept", str(err))
+        last = self.load(path)["funds"]["treasury"]["last"]
+        self.assertEqual(last["txid"], bid("tx"))
+        self.assertEqual(last["inputs"], [b["boxId"] for b in boxes])
+        # so the next run waits for it
+        node.send_fails = None
+        out, err = self.send(node, path)
+        self.assertIsNone(err, out)
+        self.assertIn("can still be mined", out)
+        self.assertEqual(len(node.sent()), 1)
+
+    def test_state_of_another_chain_is_refused_and_left(self):
+        path = state_path()
+        other = "ab" * 32
+        body = json.dumps({"version": 1, "chain": other, "funds": {
+            "treasury": {"last": None, "suspect": ["cd" * 32], "bad_sponsors": []}}})
+        with open(path, "w") as f:
+            f.write(body)
+        node = MockNode(acc_boxes("treasury", 5))
+        out, err = self.send(node, path)
+        self.assertIsInstance(err, kp.Fail)
+        self.assertIn(other[:12], str(err))
+        self.assertIn(GENESIS_ID[:12], str(err))
+        self.assertIn("another chain", str(err))
+        with open(path) as f:
+            self.assertEqual(f.read(), body)
+        self.assertEqual(node.sent(), [])
+
+    def test_a_dry_run_never_writes_the_state(self):
+        path = state_path()
+        boxes = acc_boxes("treasury", 5)
+        node = MockNode(boxes)
+        self.assertIsNone(self.send(node, path)[1])
+        with open(path, "rb") as f:
+            before = f.read()
+        node.tip = TIP + 11                                 # window closed: a run would mark suspects
+        out, err = run(node, "treasury", "--reserve", "0", "--state-file", path)
+        self.assertIn("was not mined", out)
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), before)
+        # a --send run saves the same transitions
+        out, err = self.send(node, path)
+        st = self.load(path)["funds"]["treasury"]
+        self.assertEqual((st["last"], st["suspect"]), (None, [b["boxId"] for b in boxes]))
+
+    def test_a_refused_sponsor_is_avoided_by_the_other_fund(self):
+        path = state_path()
+        k1, k2 = bx("K1", 2 * N, KEEPER, TIP - 5), bx("K2", 3 * N, KEEPER, TIP - 5)
+        with open(path, "w") as f:
+            json.dump({"version": 1, "chain": GENESIS_ID, "funds": {
+                "treasury": {"last": None, "suspect": [], "bad_sponsors": [k1["boxId"]]}}}, f)
+        node = MockNode(acc_boxes("lp", 3), wallet=[k1, k2])
+        out, err = run(node, "lp", "--reserve", "0", "--own-box", "--api-key-file", "x", "--state-file", path)
+        self.assertIsNone(err, out)
+        self.assertIn(f"(box {k2['boxId']})", out)
+        self.assertNotIn(k1["boxId"], out)
+        out, err = run(node, "lp", "--reserve", "0", "--own-box-id", k1["boxId"], "--api-key-file", "x",
+                       "--state-file", path)
+        self.assertRegex(str(err), "was the keeper box of a merge that was not mined")
+
     def test_inside_the_window_the_next_run_waits(self):
         path = state_path()
         node = MockNode(acc_boxes("treasury", 5))
         self.assertIsNone(self.send(node, path)[1])
         before = self.load(path)
-        for tip in (TIP + 1, TIP + 10):
+        for tip in (TIP + 1, TIP + 9):
             node.tip = tip
             n_calls = len(node.calls)
             out, err = self.send(node, path)
@@ -1226,6 +1439,14 @@ class StateFile(unittest.TestCase):
             self.assertEqual(self.load(path), before)
         code, out, err = main_with(node, ["treasury", "--reserve", "0", "--send", "--yes", "--state-file", path])
         self.assertEqual((code, err), (0, ""))
+        # at TIP + 10 block TIP + 10, the last that could hold the merge, is applied: the window has closed
+        node.tip = TIP + 10
+        out, err = self.send(node, path)
+        self.assertIn(f"merge {bid('tx')} was not mined by height {TIP + 10}", out)
+        self.assertIsInstance(err, kp.Fail)
+        st = self.load(path)["funds"]["treasury"]
+        self.assertEqual((st["last"], len(st["suspect"])), (None, 5))
+        self.assertEqual(len(node.sent()), 1)
 
     def test_not_mined_marks_suspects_and_needs_own_box(self):
         path = state_path()
@@ -1301,7 +1522,7 @@ class StateFile(unittest.TestCase):
         st = self.load(path)["funds"]["treasury"]
         self.assertEqual(st["last"]["inputs"], [b["boxId"] for b in more])
         self.assertEqual(st["suspect"], [])
-        # a dry run after a mined merge clears it too
+        # a dry run after a mined merge forgets it in memory only; a --send run clears it in the file
         path2 = state_path()
         node = MockNode(boxes)
         self.assertIsNone(self.send(node, path2)[1])
@@ -1313,19 +1534,22 @@ class StateFile(unittest.TestCase):
         del node.boxes[boxes[4]["boxId"]]
         out, err = run(node, "treasury", "--reserve", "0", "--state-file", path2)
         self.assertIsNone(err, out)
+        self.assertIsNotNone(self.load(path2)["funds"]["treasury"]["last"])
+        out, err = self.send(node, path2)
+        self.assertIsNone(err, out)
         self.assertIsNone(self.load(path2)["funds"]["treasury"]["last"])
 
     def test_spent_suspects_are_pruned(self):
         path = state_path()
         boxes = acc_boxes("treasury", 4)
         gone = bx("gone", 3 * N, TACC)
-        st = {"version": 1, "funds": {"treasury": {"last": None, "suspect": [gone["boxId"], boxes[0]["boxId"]],
-                                                   "bad_sponsors": []}}}
+        st = {"version": 1, "chain": GENESIS_ID,
+              "funds": {"treasury": {"last": None, "suspect": [gone["boxId"], boxes[0]["boxId"]], "bad_sponsors": []}}}
         with open(path, "w") as f:
             json.dump(st, f)
         kb = bx("K", 2 * N, KEEPER, TIP - 5)
         out, err = run(MockNode(boxes, wallet=[kb]), "treasury", "--reserve", "0", "--own-box", "--api-key-file", "x",
-                       "--state-file", path)
+                       "--send", "--yes", "--state-file", path)
         self.assertIsNone(err, out)
         got = self.load(path)
         self.assertEqual(got["funds"]["treasury"]["suspect"], [boxes[0]["boxId"]])
@@ -1334,10 +1558,12 @@ class StateFile(unittest.TestCase):
 
     def test_a_state_file_not_ours_is_an_error_and_left_alone(self):
         boxes = acc_boxes("treasury", 5)
-        for body in ("{not json", "", "[]", '{"version": 2, "funds": {}}',
-                     '{"version": 1, "funds": {"treasury": {"last": null, "suspect": ["zz"], "bad_sponsors": []}}}',
-                     '{"version": 1, "funds": {"btc": {"last": null, "suspect": [], "bad_sponsors": []}}}',
-                     '{"version": 1, "funds": {"lp": {"last": {"txid": "x"}, "suspect": [], "bad_sponsors": []}}}'):
+        c = f'"chain": "{GENESIS_ID}", '
+        for body in ("{not json", "", "[]", '{' + c + '"version": 2, "funds": {}}',
+                     '{"version": 1, "funds": {}}', '{"version": 1, "chain": "zz", "funds": {}}',
+                     '{' + c + '"version": 1, "funds": {"treasury": {"last": null, "suspect": ["zz"], "bad_sponsors": []}}}',
+                     '{' + c + '"version": 1, "funds": {"btc": {"last": null, "suspect": [], "bad_sponsors": []}}}',
+                     '{' + c + '"version": 1, "funds": {"lp": {"last": {"txid": "x"}, "suspect": [], "bad_sponsors": []}}}'):
             path = state_path()
             with open(path, "w") as f:
                 f.write(body)
@@ -1507,6 +1733,20 @@ class Transport(unittest.TestCase):
             n.call("/wallet/boxes/unspent?limit=1")
         self.assertEqual(kp.OPENER.reqs[0].headers.get("Api_key"), "SECRETKEYVALUE")
         self.assertNotIn("SECRET", str(cm.exception))
+
+    def test_refusal_and_no_answer_are_told_apart(self):
+        kp.OPENER = FakeOpener(b'{"detail": "Malformed transaction"}', code=400)
+        with self.assertRaises(kp.Declined):
+            kp.Node("http://127.0.0.1:9").call("/transactions", {})
+
+        class Down:
+            def open(self, req, timeout=None):
+                raise urllib.error.URLError("connection refused")
+        kp.OPENER = Down()
+        with self.assertRaises(kp.Fail) as cm:
+            kp.Node("http://127.0.0.1:9").call("/transactions", {})
+        self.assertNotIsInstance(cm.exception, kp.Declined)
+        self.assertIn("cannot reach node", str(cm.exception))
 
     def test_redirect_refused_and_loopback_warning(self):
         with self.assertRaisesRegex(kp.Fail, "redirect"):

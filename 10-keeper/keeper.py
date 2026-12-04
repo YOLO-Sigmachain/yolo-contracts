@@ -53,11 +53,11 @@ treated as refused somewhere: rebuild it with --own-box (and a wallet box other 
 it carried). Do not run this while a fund signing round (forward) is open: a merge of a box
 the forward names voids the signed forward.
 
-State file (--state-file, needed with --yes): JSON, written owner-only. After a send the tool
-records the merge. The next run waits (exit 0) while that merge can still be mined; once its
-window has closed with its boxes still unspent, those boxes are marked as refused somewhere
-and its keeper box is never used again: a batch holding a marked box is built only with
---own-box.
+State file (--state-file, needed with --yes): JSON, written owner-only. Just before a send the
+tool records the merge; a dry run never writes the file. The next run waits (exit 0) while
+that merge can still be mined; once its window has closed with its boxes still unspent, those
+boxes are marked as refused somewhere and its keeper box is never used again: a batch holding
+a marked box is built only with --own-box.
 
 Exit status: 0 when a merge was built (and sent with --send) or when there is nothing to do;
 1 on any error, with the message on stderr (among them: a stale merge of this fund in the
@@ -65,7 +65,7 @@ pool, and a scan cut by --scan-limit with no merge built).
 
 Python 3.8+, standard library only. The node needs extraIndex = true.
 """
-import argparse, hashlib, http.client, ipaddress, json, os, re, sys, tempfile, urllib.error, urllib.parse, urllib.request
+import argparse, fcntl, hashlib, http.client, ipaddress, json, os, re, sys, tempfile, urllib.error, urllib.parse, urllib.request
 from decimal import Decimal, InvalidOperation
 
 NANO = 10**9
@@ -94,7 +94,7 @@ NAMES = {"treasury": "Treasury", "lp": "Liquidity fund"}
 FUNDSIGN_MAX_BOXES = 50        # fundsign.py forward --max-boxes default
 FUNDSIGN_MIN_BOX = "0.01"      # fundsign.py forward --min-box default
 
-SCAN_PAGE = 500
+SCAN_PAGE = 5000
 POOL_PAGE = 100
 POOL_MAX_PAGES = 50
 BYIDS_CHUNK = 500
@@ -112,6 +112,10 @@ P2PK_RE = re.compile(r"0008cd[0-9a-f]{66}")
 
 class Fail(Exception):
     pass
+
+
+class Declined(Fail):
+    """The node answered and refused (an HTTP error reply), as opposed to no answer at all."""
 
 
 def check_id(s, what="box id"):
@@ -254,7 +258,7 @@ class Node:
                 body = r.read()
                 return json.loads(body) if body else None
         except urllib.error.HTTPError as e:
-            raise Fail(f"node refused {path.split('?')[0][:80]}: HTTP {e.code}: {node_message(e.read())}")
+            raise Declined(f"node refused {path.split('?')[0][:80]}: HTTP {e.code}: {node_message(e.read())}")
         except (urllib.error.URLError, OSError) as e:
             raise Fail(f"cannot reach node at {self.url}: {e}")
 
@@ -318,6 +322,12 @@ def accumulation_tree(node, fund):
     raise Fail(f"no {fund} accumulation output found in the last 50 blocks")
 
 
+def genesis_id(node):
+    """The chain a state file belongs to: the box id of the genesis emission box (element 0 of
+    /utxo/genesis)."""
+    return check_id(node.call("/utxo/genesis")[0]["boxId"], "genesis box id")
+
+
 # ---------------------------------------------------------------- reading the chain and the pool
 
 OVER_CAP = "of at least 0.025 YOLO over the cap"
@@ -329,9 +339,14 @@ def scan_and_select(node, tree, tip, a, pool_spent):
     checked as present (/utxo/withPool/byIds) and everything read so far is run through
     select(). Reading stops when the batch is full (--max-boxes boxes of at least 0.025 YOLO
     chosen, or one left over the cap), when the index ends, or when --scan-limit boxes have
-    been read. Returns (scanned, present, selection, end), end one of "index", "batch",
-    "limit"."""
+    been read. The boxes chosen are then checked as present once more (a box spent while later
+    pages were read is dropped and the choice made again). Returns (scanned, present, selection,
+    end), end one of "index", "batch", "limit"."""
     scanned, seen, present, offset, read = [], set(), {}, 0, 0
+
+    def choose():
+        return select(scanned, present, pool_spent, tree, tip, a.reserve, a.reserve_min_nano, a.max_boxes,
+                      a.own_box, a.rent_margin)
     while True:
         page = min(SCAN_PAGE, a.scan_limit - read)
         items = items_of(node.call(
@@ -344,15 +359,28 @@ def scan_and_select(node, tree, tip, a, pool_spent):
                 scanned.append(b)
                 new.append(b["boxId"])
         present.update(present_boxes(node, [x for x in new if isinstance(x, str) and ID_RE.fullmatch(x)]))
-        sel = select(scanned, present, pool_spent, tree, tip, a.reserve, a.reserve_min_nano, a.max_boxes,
-                     a.own_box, a.rent_margin)
+        sel = choose()
         if len(items) < page:
-            return scanned, present, sel, "index"
+            end = "index"
+            break
         if sel["eligible"] >= a.max_boxes or sel["left"][OVER_CAP]:
-            return scanned, present, sel, "batch"
+            end = "batch"
+            break
         if read >= a.scan_limit:
-            return scanned, present, sel, "limit"
+            # the last page was exactly full: one probe tells whether the index ended there
+            more = items_of(node.call(
+                f"/blockchain/box/unspent/byErgoTree?offset={offset + page}&limit=1&sortDirection=asc", tree))
+            end = "limit" if more else "index"
+            break
         offset += page
+    ids = [b["boxId"] for b in sel["chosen"]]
+    still = present_boxes(node, ids)
+    gone = [x for x in ids if x not in still]
+    if gone:
+        for x in gone:
+            present.pop(x, None)
+        sel = choose()
+    return scanned, present, sel, end
 
 
 def present_boxes(node, ids):
@@ -759,15 +787,18 @@ def is_id(x):
 
 
 def check_state(d, path):
-    """The state file's shape: {"version": 1, "funds": {"treasury": {...}, "lp": {...}}}, each
-    fund {"last": null or {txid, inputs, keeper_box, built_height, last_height}, "suspect":
-    [box ids], "bad_sponsors": [box ids]}. Anything else is not this tool's file."""
+    """The state file's shape: {"version": 1, "chain": genesis box id, "funds": {"treasury":
+    {...}, "lp": {...}}}, each fund {"last": null or {txid, inputs, keeper_box, built_height,
+    last_height}, "suspect": [box ids], "bad_sponsors": [box ids]}. Anything else is not this
+    tool's file."""
     def bad(where):
         raise Fail(f"the state file {path} is not this tool's ({where}); it is left as it is")
-    if not isinstance(d, dict) or set(d) != {"version", "funds"}:
+    if not isinstance(d, dict) or set(d) != {"version", "chain", "funds"}:
         bad("top level")
     if not is_int(d["version"]) or d["version"] != 1:
         bad("version")
+    if not is_id(d["chain"]):
+        bad("chain")
     funds = d["funds"]
     if not isinstance(funds, dict) or not set(funds) <= set(FUNDS):
         bad("funds")
@@ -795,7 +826,7 @@ def load_state(path):
     if os.path.islink(path):
         raise Fail(f"the state file {path} is a symbolic link; refusing to read or write through it")
     if not os.path.lexists(path):
-        return {"version": 1, "funds": {f: empty_fund_state() for f in FUNDS}}
+        return {"version": 1, "chain": None, "funds": {f: empty_fund_state() for f in FUNDS}}
     try:
         with open(path) as f:
             d = json.load(f)
@@ -830,7 +861,9 @@ def state_start(node, fund, st, tip, path):
     """At the start of a run with a state file, before choosing. Drops spent boxes from
     `suspect`; then looks at the merge last sent: mined (none of its inputs unspent) -> forgotten;
     still within its window -> (stop lines, None); window closed with inputs unspent -> those
-    inputs become suspects, its keeper box a bad sponsor. Returns (stop lines or None, note or None)."""
+    inputs become suspects, its keeper box a bad sponsor. The changes are written to `path` only
+    when it is given (a --send run); a dry run passes None and never writes the state file.
+    Returns (stop lines or None, note or None)."""
     e = st["funds"][fund]
     changed, note = False, None
     if e["suspect"]:
@@ -844,8 +877,8 @@ def state_start(node, fund, st, tip, path):
         still = [x for x in last["inputs"] if x in here]
         if not still:
             e["last"], changed = None, True
-        elif tip <= last["last_height"]:
-            if changed:
+        elif tip < last["last_height"]:
+            if changed and path is not None:
                 save_state(path, st)
             return [f"{NAMES[fund]}: merge {last['txid']} sent earlier can still be mined up to height "
                     f"{last['last_height']} (chain at {tip}); nothing built."], None
@@ -858,7 +891,7 @@ def state_start(node, fund, st, tip, path):
                     f"are treated as refused somewhere ({len(still)} still unspent, marked)"
                     + (f" and its keeper box {last['keeper_box']} is not used again" if last["keeper_box"] else "")
                     + ".")
-    if changed:
+    if changed and path is not None:
         save_state(path, st)
     return None, note
 
@@ -871,7 +904,7 @@ def plan(node, fund, tree, a, st=None, start=False):
     `start`: the first plan of a run, which first looks at the merge last sent."""
     tip = node.build_height()
     if st is not None and start:
-        stop, note = state_start(node, fund, st, tip, a.state_file)
+        stop, note = state_start(node, fund, st, tip, a.state_file if a.send else None)
         if stop:
             return {"stop": stop}
         if note:
@@ -881,7 +914,7 @@ def plan(node, fund, tree, a, st=None, start=False):
     spent, _ = pool_view(txs, tree, set())
     scanned, present, sel, end = scan_and_select(node, tree, tip, a, spent)
     scan_note = f"read {len(scanned):,} boxes at the script" + {
-        "index": " (all of them)",
+        "index": " (to the end of the index)",
         "batch": "; stopped once a full batch was found; boxes after them were not looked at",
         "limit": f"; stopped at --scan-limit {a.scan_limit:,}; boxes after them were not looked at"}[end]
     ids = [b["boxId"] for b in scanned if isinstance(b.get("boxId"), str) and ID_RE.fullmatch(b["boxId"])]
@@ -925,7 +958,7 @@ def plan(node, fund, tree, a, st=None, start=False):
     if not chosen:
         if end == "limit":
             raise cut("nothing qualifies among the boxes read")
-        return {"stop": [f"{head} nothing qualifies to merge in the next block; nothing built "
+        return {"stop": [f"{head} nothing qualifies at the current height; nothing built "
                          f"({scan_note}; left out: {short})."]}
     oldest = min(b["creationHeight"] for b in chosen)
     near_rent = oldest + RENT_AGE - a.rent_margin <= tip + 1
@@ -944,7 +977,8 @@ def plan(node, fund, tree, a, st=None, start=False):
     keeper = None
     if a.own_box:
         taken = min(a.fee_nano, fee_ceiling(sel["eligible"]))
-        keeper = pick_keeper_box(node, a.fee_nano - taken, a.own_box_id, tree, set(fst["bad_sponsors"]))
+        avoid = {x for e in st["funds"].values() for x in e["bad_sponsors"]} if st is not None else set()
+        keeper = pick_keeper_box(node, a.fee_nano - taken, a.own_box_id, tree, avoid)
     tx, fig = build_merge(chosen, tree, tip, a.fee_nano, keeper)
     lines = summary(node, fund, tree, fig, sel, a, near_rent, oldest)
     lines += left_lines + [f"  scan              {scan_note}"]
@@ -1023,8 +1057,33 @@ def confirm(lines, a, verb):
 
 
 def run(node, a):
+    """One run. With a state file, PATH.lock is held (flock, exclusive) from before the state is
+    read until the run returns: two runs sharing one state file would erase each other's record."""
+    lock = None
+    if a.state_file:
+        lock = os.open(a.state_file + ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        if lock is not None:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise Fail("another keeper run holds the state file; nothing done")
+        run_locked(node, a)
+    finally:
+        if lock is not None:
+            os.close(lock)
+
+
+def run_locked(node, a):
     st = load_state(a.state_file) if a.state_file else None
     tree = accumulation_tree(node, a.fund)
+    if st is not None:
+        chain = genesis_id(node)
+        if st["chain"] is None:
+            st["chain"] = chain
+        elif st["chain"] != chain:
+            raise Fail(f"the state file {a.state_file} belongs to another chain (genesis box {st['chain'][:12]}..., "
+                       f"this node's {chain[:12]}...); it is left as it is")
     p = plan(node, a.fund, tree, a, st, start=True)
     if "stop" in p:
         print("\n".join(p["stop"]))
@@ -1071,20 +1130,40 @@ def run(node, a):
                "outputs": [{k: o[k] for k in ("value", "ergoTree", "creationHeight", "assets", "additionalRegisters")}
                            for o in signed["outputs"]]}, p["inputs"], tree)
     checked = node.call("/transactions/check", signed)
-    sent = node.call("/transactions", signed)
     f = p["fig"]
-    print(f"\nsent: {sent}")
-    if st is not None:
-        st["funds"][a.fund]["last"] = {
-            "txid": str(sent), "inputs": [b["boxId"] for b in p["inputs"] if b["ergoTree"] == tree],
+    fs = st["funds"][a.fund] if st is not None else None
+    if fs is not None:
+        # the record is written before the send: a send whose record is lost is sent again
+        fs["last"] = {
+            "txid": str(checked), "inputs": [b["boxId"] for b in p["inputs"] if b["ergoTree"] == tree],
             "keeper_box": p["keeper"]["boxId"] if p["keeper"] else None,
             "built_height": f["height"], "last_height": f["last_height"]}
         try:
             save_state(a.state_file, st)
-        except OSError as e:
-            raise Fail(f"merge {sent} was sent, but the state file {a.state_file} could not be written: {e}")
+        except (OSError, Fail) as e:
+            raise Fail(f"merge {checked}: the state file {a.state_file} could not be written ({e}); nothing sent")
+    try:
+        sent = node.call("/transactions", signed)
+    except Declined:
+        if fs is not None:
+            fs["last"] = None
+            try:
+                save_state(a.state_file, st)
+            except (OSError, Fail):
+                pass
+        raise
+    except Fail as e:
+        raise Fail(f"{e}. The outcome of the send is unknown"
+                   + (f"; the record of merge {checked} was kept in {a.state_file}" if fs is not None else "") + ".")
+    print(f"\nsent: {sent}")
     if checked != sent:
         print(f"keeper: WARNING: the node's check gave id {checked} and the send gave {sent}", file=sys.stderr)
+        if fs is not None:
+            fs["last"]["txid"] = str(sent)
+            try:
+                save_state(a.state_file, st)
+            except (OSError, Fail):
+                pass
     print(f"it must be mined by height {f['last_height']} (outputs dated {f['height']}).")
     if p["keeper"] is None:
         print("If it is not in a block by then, treat it as refused somewhere: its boxes may be refused by the miner "
