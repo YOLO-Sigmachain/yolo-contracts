@@ -357,18 +357,52 @@ class Helpers(unittest.TestCase):
             self.assertIn(f'fromBase16("{kp.MINER_FEE_TREE}")', src)
             self.assertIn("out0.creationInfo._1 >= HEIGHT - 10", src)
 
-    def test_cost_table_is_empty_and_labelled(self):
-        self.assertEqual(kp.COST_TABLE, {})
-        self.assertIn("not measured yet", kp.cost_line(50))
-        saved = dict(kp.COST_TABLE)
-        try:
-            kp.COST_TABLE.update({10: 100_000, 50: 600_000})
-            self.assertIn("ESTIMATE", kp.cost_line(50))
-            self.assertIn("ESTIMATE at most about 600,000", kp.cost_line(20))
-            self.assertIn("not measured for 60 boxes", kp.cost_line(60))
-        finally:
-            kp.COST_TABLE.clear()
-            kp.COST_TABLE.update(saved)
+    def test_cost_table_holds_the_measured_merges(self):
+        self.assertEqual(set(kp.COST_TABLE), {"A", "B"})
+        self.assertEqual(sorted(kp.COST_TABLE["A"]), [3, 5, 10, 20, 30, 50, 75, 100, 125, 150, 175, 190, 197, 198, 200])
+        self.assertEqual(kp.COST_TABLE["A"][197] + kp.FEE_OUTPUT_COST, 1_000_058)      # the refusal's own sum
+        self.assertGreater(kp.COST_TABLE["A"][197] + kp.FEE_OUTPUT_COST, kp.RELAY_COST_LIMIT)
+        self.assertLess(kp.COST_TABLE["A"][190] + kp.FEE_OUTPUT_COST, kp.RELAY_COST_LIMIT)
+        self.assertEqual(kp.COST_TABLE["B"], {1: 14_855, 2: 17_045, 3: 19_261, 50: 156_403, 100: 373_203})
+        self.assertEqual((kp.RELAY_COST_LIMIT, kp.FEE_OUTPUT_COST, kp.MAX_BOXES_LIMIT), (1_000_000, 2_100, 190))
+
+    def test_cost_line(self):
+        tail = "; with 2,100 for the fee output that is {:,} of the relay limit 1,000,000"
+        # an exact entry
+        self.assertEqual(kp.cost_line(50), "ESTIMATE 153,350 (measured for 50 boxes on a private chain, 4 Dec 2026)"
+                         + tail.format(155_450))
+        self.assertEqual(kp.cost_line(50, "A"), kp.cost_line(50))
+        self.assertEqual(kp.cost_line(50, "B"), "ESTIMATE 156,403 (measured for 50 boxes on a private chain, 4 Dec 2026)"
+                         + tail.format(158_503))
+        # between two measured counts: the line between them, rounded up
+        self.assertEqual(-(-(252_375 - 153_350) * 10 // 25) + 153_350, 192_960)
+        self.assertEqual(kp.cost_line(60), "ESTIMATE about 192,960 (between the measured 50 and 75 boxes)"
+                         + tail.format(195_060))
+        self.assertEqual(kp.cost_line(4), "ESTIMATE about 18,977 (between the measured 3 and 5 boxes)"   # 2,248.5 up
+                         + tail.format(21_077))
+        # layout B with no entry: layout A's figure plus 5,000 for the signed box
+        self.assertEqual(kp.SIGNED_BOX_COST, 5_000)
+        for n in (3, 50, 100):                                   # what the signed box added in the measured merges
+            self.assertLess(kp.COST_TABLE["B"][n] - kp.COST_TABLE["A"][n], kp.SIGNED_BOX_COST)
+        self.assertEqual(kp.cost_line(60, "B"), "ESTIMATE about 197,960 (between the measured 50 and 75 boxes, plus "
+                         "5,000 for the signed box)" + tail.format(200_060))
+        self.assertEqual(kp.cost_line(10, "B"), "ESTIMATE about 37,980 (measured for 10 boxes on a private chain, "
+                         "4 Dec 2026, plus 5,000 for the signed box)" + tail.format(40_080))
+        # below the smallest measured count
+        self.assertEqual(kp.cost_line(2), "ESTIMATE at most about 16,728 (measured for 3 boxes, the smallest measured "
+                         "merge)" + tail.format(18_828))
+        self.assertIn("ESTIMATE 17,045 (measured for 2 boxes", kp.cost_line(2, "B"))
+        # 196, the largest merge the node accepted, lies between 190 and 197; 199 between 198 and 200
+        self.assertIn("between the measured 190 and 197 boxes", kp.cost_line(196))
+        self.assertIn("between the measured 198 and 200 boxes", kp.cost_line(199))
+        # above the largest measured count
+        for layout in ("A", "B"):
+            self.assertEqual(kp.cost_line(201, layout), "not measured for 201 boxes (the largest measured merge is "
+                             "200 boxes)")
+        for n in range(1, 201):
+            for layout in ("A", "B"):
+                self.assertIn("ESTIMATE", kp.cost_line(n, layout))
+                self.assertNotIn("provisional", kp.cost_line(n, layout))
 
     def test_size_bound_covers_the_computed_size(self):
         for fund in TREES:
@@ -723,7 +757,9 @@ class Runs(unittest.TestCase):
             for s in ("boxes in          10 (10 of at least 0.025 YOLO, 0 dust)", "total in          30 YOLO",
                       "merged box        29.999 YOLO to ADDR", "miner fee         0.001 YOLO",
                       "taken from fund   0.001 YOLO; the contract's ceiling here is 0.0045 YOLO (9 x 0.0005)",
-                      "keeper box        none", "cost              not measured yet",
+                      "keeper box        none",
+                      "cost              ESTIMATE 32,980 (measured for 10 boxes on a private chain, 4 Dec 2026); "
+                      "with 2,100 for the fee output that is 35,080 of the relay limit 1,000,000",
                       f"built at height   {TIP}; every output dated {TIP}; it can be mined at heights {TIP + 1} to {TIP + 10}",
                       "left out          50 reserved for the signers' next forward", "node check        accepted"):
                 self.assertIn(s, out)
@@ -995,11 +1031,19 @@ class Runs(unittest.TestCase):
                       "looked at", out)
         self.assertIn("boxes in          50 (50 of at least 0.025 YOLO", out)
         self.assertIn("left out          50 reserved", out)
-        # the size cap fills a batch as well: one box of at least 0.025 YOLO left over it
+        # the size cap fills a batch as well: one box of at least 0.025 YOLO left over it. check_args
+        # refuses --max-boxes above MAX_BOXES_LIMIT (the relay cost limit binds long before the size
+        # limit), so the cap is raised after it, to reach the size cap in the scan
+        with self.assertRaisesRegex(kp.Fail, "--max-boxes must be at most 190"):
+            args("treasury", "--max-boxes", "100000")
         many = acc_boxes("treasury", 3000, ch0=1, prefix="M")          # about 2,890 fit under 98,304 bytes
         node = MockNode(many + acc_boxes("treasury", 600, ch0=TIP - 3000, prefix="Y"))
-        out, err = run(node, "treasury", "--reserve", "0", "--max-boxes", "100000")
-        self.assertIsNone(err, out)
+        a = args("treasury", "--reserve", "0")
+        a.max_boxes = 100000
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            kp.run(node, a)
+        out = buf.getvalue()
         self.assertIn("read 3,000 boxes at the script; stopped once a full batch was found", out)
         self.assertEqual(len(self.pages(node)), 6)
         self.assertIn("of at least 0.025 YOLO over the cap", out)
@@ -1099,6 +1143,25 @@ class SignedPath(unittest.TestCase):
         check_merge(self, sign["tx"], boxes + [kb], TACC, TIP, name="run-signed-treasury-B3")
         self.assertEqual(len(node.sent()), 1)
         self.assertEqual(node.sent()[0]["outputs"][1]["value"], 2 * N)
+
+    def test_summary_gives_the_cost_of_the_layout_built(self):
+        node, boxes, kb = self.setup()
+        out, err = run(node, "treasury", "--reserve", "0", "--own-box", "--api-key-file", "x")
+        self.assertIsNone(err, out)
+        self.assertIn("MERGE (layout B", out)
+        self.assertIn("cost              ESTIMATE 19,261 (measured for 3 boxes on a private chain, 4 Dec 2026); with "
+                      "2,100 for the fee output that is 21,361 of the relay limit 1,000,000", out)
+        # the same three boxes without a keeper box: layout A's figure
+        out, err = run(MockNode(boxes), "treasury", "--reserve", "0")
+        self.assertIsNone(err, out)
+        self.assertIn("MERGE (layout A", out)
+        self.assertIn("cost              ESTIMATE 16,728 (measured for 3 boxes", out)
+        # four boxes in layout B: no entry, so layout A's figure plus 5,000
+        node = MockNode(acc_boxes("treasury", 4), wallet=[kb])
+        out, err = run(node, "treasury", "--reserve", "0", "--own-box", "--api-key-file", "x")
+        self.assertIsNone(err, out)
+        self.assertIn("cost              ESTIMATE about 23,977 (between the measured 3 and 5 boxes, plus 5,000 for the "
+                      "signed box)", out)
 
     def test_signed_transaction_must_be_the_one_built(self):
         tampers = [
@@ -1238,6 +1301,32 @@ class SignedPath(unittest.TestCase):
         self.assertEqual(node.sent(), [])
 
 
+# Three refusal texts a real node (release 3) returned on 4 Dec 2026, in the detail field of its
+# HTTP 400 reply; ids replaced. Text 2 quotes the whole transaction before the reason. Text 3 is
+# as POST /transactions gives it, without the "Malformed transaction: " that only the check path adds.
+REFUSAL_COST = (f"Malformed transaction: Mempool policy declines transaction {bid('r1')}: it costs 997958 and its 1 fee "
+                "output(s) add up to 2100 to the miner's fee transaction, together 1000058, above the transaction cost "
+                "limit 1000000 (ergo.node.maxTransactionCost)")
+REFUSAL_QUOTED = (
+    f"Malformed transaction: Transaction ErgoTransaction(id: {bid('r2')}, inputs: "
+    + '[{"boxId":"' + bid("r2in0") + '","spendingProof":{"proofBytes":"","extension":{}}},{'
+    + "".join('"boxId":"' + bid(f"r2in{i}") + '","spendingProof":{"proofBytes":"","extension":{}}},'
+              + '{"value":1000000,"ergoTree":"(x' + str(i) + ')). (y)","creationHeight":1},{' for i in range(1, 20))
+    + '"transactionId":"' + bid("r2tx") + '","index":1}], size: 7371) has too high cost 1005744')
+REFUSAL_BOXES = (f"Mempool policy declines transaction {bid('r3')}: it spends 3 box(es) refused "
+                 "after a transaction spending them failed or went over its recorded cost at block assembly; add an "
+                 "input of your own, a plain key-signed box (P2PK with its signature), to spend them")
+
+
+def refusal_body(text):
+    return json.dumps({"error": 400, "reason": "bad.request", "detail": text}).encode()
+
+
+def declined(text):
+    """The Declined that Node.call raises for this refusal of POST /transactions."""
+    return kp.Declined(f"node refused /transactions: HTTP 400: {kp.node_message(refusal_body(text))}")
+
+
 class StateFile(unittest.TestCase):
     """--state-file: what an unattended keeper remembers between runs."""
 
@@ -1349,6 +1438,195 @@ class StateFile(unittest.TestCase):
         self.assertIsInstance(err, kp.Declined)
         self.assertEqual(len(node.sent()), 1)
         self.assertIsNone(self.load(path)["funds"]["treasury"]["last"])
+
+    def test_send_of_refused_boxes_marks_them(self):
+        path = state_path()
+        boxes = acc_boxes("treasury", 5)
+        ids = [b["boxId"] for b in boxes]
+        k1 = bx("K1", 2 * N, KEEPER, TIP - 5)
+        node = MockNode(boxes, wallet=[k1])
+        node.send_fails = declined(REFUSAL_BOXES)
+        out, err = self.send(node, path)
+        self.assertIsInstance(err, kp.Declined)
+        self.assertEqual(str(err), f"node refused /transactions: HTTP 400: {REFUSAL_BOXES}. These boxes are now marked "
+                                   f"in {path}; run again with --own-box --api-key-file FILE")
+        self.assertEqual(len(node.sent()), 1)
+        got = self.load(path)                                    # read back from disk
+        self.assertEqual(got["funds"]["treasury"], {"last": None, "suspect": ids, "bad_sponsors": []})
+        self.assertEqual(got["funds"]["lp"], {"last": None, "suspect": [], "bad_sponsors": []})
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        # through main, with a second state file: exit 1 with the message on stderr (a second send)
+        code, _, e = main_with(node, ["treasury", "--reserve", "0", "--send", "--yes", "--state-file", state_path()])
+        self.assertEqual(code, 1)
+        self.assertIn("These boxes are now marked", e)
+        self.assertEqual(len(node.sent()), 2)
+        # the next run in layout A is refused before any send: the boxes are marked
+        node.send_fails = None
+        out, err = self.send(node, path)
+        self.assertRegex(str(err), "5 box\\(es\\) of this batch were in a merge that was not mined within its window, "
+                                   "or that the node declined because it had refused them; ")
+        self.assertEqual(len(node.sent()), 2)
+        # with a box of the keeper's own it goes ahead
+        out, err = self.send(node, path, "--own-box", "--api-key-file", "x")
+        self.assertIsNone(err, out)
+        sign = [d for p, d in node.posts if p == "/wallet/transaction/sign"][-1]
+        self.assertEqual([i["boxId"] for i in sign["tx"]["inputs"]], ids + [k1["boxId"]])
+        self.assertEqual(len(node.sent()), 3)
+
+    def test_send_of_refused_boxes_with_a_keeper_box_marks_both(self):
+        path = state_path()
+        boxes = acc_boxes("treasury", 5)
+        ids = [b["boxId"] for b in boxes]
+        k1, k2 = bx("K1", 2 * N, KEEPER, TIP - 5), bx("K2", 3 * N, KEEPER, TIP - 5)
+        old = "cd" * 32
+        with open(path, "w") as f:                               # one box already marked, one sponsor refused before
+            json.dump({"version": 1, "chain": GENESIS_ID, "funds": {
+                "treasury": {"last": None, "suspect": [ids[0]], "bad_sponsors": [old]}}}, f)
+        node = MockNode(boxes, wallet=[k1, k2])
+        node.send_fails = declined(REFUSAL_BOXES)
+        out, err = self.send(node, path, "--own-box", "--api-key-file", "x")
+        self.assertIsInstance(err, kp.Declined)
+        self.assertIn("it spends 3 box(es) refused", REFUSAL_BOXES)    # more than the keeper box: all marked
+        self.assertEqual(str(err), f"node refused /transactions: HTTP 400: {REFUSAL_BOXES}. These boxes and the keeper "
+                                   f"box are now marked in {path}; run again with --own-box-id BOXID naming a "
+                                   "different box of your own")
+        st = self.load(path)["funds"]["treasury"]
+        self.assertEqual(st, {"last": None, "suspect": ids, "bad_sponsors": [old, k1["boxId"]]})   # no duplicates
+        # the next run picks another keeper box, and naming the refused one is refused
+        node.send_fails = None
+        out, err = self.send(node, path, "--own-box-id", k1["boxId"], "--api-key-file", "x")
+        self.assertRegex(str(err), "was the keeper box of a merge that was not mined within its window, or that the "
+                                   "node declined for refused boxes; ")
+        out, err = self.send(node, path, "--own-box", "--api-key-file", "x")
+        self.assertIsNone(err, out)
+        sign = [d for p, d in node.posts if p == "/wallet/transaction/sign"][-1]
+        self.assertEqual([i["boxId"] for i in sign["tx"]["inputs"]], ids + [k2["boxId"]])
+        st = self.load(path)["funds"]["treasury"]
+        self.assertEqual((st["suspect"], st["bad_sponsors"], st["last"]["keeper_box"]),
+                         (ids, [old, k1["boxId"]], k2["boxId"]))
+
+    def test_send_of_refused_boxes_without_a_state_file(self):
+        boxes = acc_boxes("treasury", 5)
+        node = MockNode(boxes)
+        node.send_fails = declined(REFUSAL_BOXES)
+        out, err = run(node, "treasury", "--reserve", "0", "--send", stdin_tty=True, answers=["YES"])
+        self.assertIsInstance(err, kp.Declined)
+        self.assertEqual(str(err), f"node refused /transactions: HTTP 400: {REFUSAL_BOXES}. Run again with --own-box "
+                                   "--api-key-file FILE")
+        kb = bx("K", 2 * N, KEEPER, TIP - 5)
+        node = MockNode(boxes, wallet=[kb])
+        node.send_fails = declined(REFUSAL_BOXES)
+        out, err = run(node, "treasury", "--reserve", "0", "--own-box", "--api-key-file", "x", "--send",
+                       stdin_tty=True, answers=["YES"])
+        self.assertIsInstance(err, kp.Declined)
+        self.assertEqual(str(err), f"node refused /transactions: HTTP 400: {REFUSAL_BOXES}. Run again with --own-box-id "
+                                   "BOXID naming a different box of your own")
+        # a text that already ends with a full stop does not get a second one
+        node = MockNode(boxes)
+        node.send_fails = declined(REFUSAL_BOXES + ".")
+        out, err = run(node, "treasury", "--reserve", "0", "--send", stdin_tty=True, answers=["YES"])
+        self.assertEqual(str(err), f"node refused /transactions: HTTP 400: {REFUSAL_BOXES}. Run again with --own-box "
+                                   "--api-key-file FILE")
+
+    def test_send_of_one_refused_box_with_a_keeper_box_marks_only_the_keeper_box(self):
+        one = REFUSAL_BOXES.replace("it spends 3 box(es)", "it spends 1 box(es)")
+        self.assertNotEqual(one, REFUSAL_BOXES)
+        path = state_path()
+        boxes = acc_boxes("treasury", 5)
+        ids = [b["boxId"] for b in boxes]
+        k1, k2 = bx("K1", 2 * N, KEEPER, TIP - 5), bx("K2", 3 * N, KEEPER, TIP - 5)
+        node = MockNode(boxes, wallet=[k1, k2])
+        node.send_fails = declined(one)
+        out, err = self.send(node, path, "--own-box", "--api-key-file", "x")
+        self.assertIsInstance(err, kp.Declined)
+        self.assertEqual(str(err), f"node refused /transactions: HTTP 400: {one}. The keeper box is now marked in "
+                                   f"{path}; run again with --own-box-id BOXID naming a different box of your own")
+        self.assertEqual(self.load(path)["funds"]["treasury"], {"last": None, "suspect": [], "bad_sponsors": [k1["boxId"]]})
+        # the next run in layout A over the same boxes is not stopped by a suspect mark
+        node.send_fails = None
+        out, err = self.send(node, path)
+        self.assertIsNone(err, out)
+        self.assertIn("MERGE (layout A", out)
+        self.assertEqual([i["boxId"] for i in node.sent()[-1]["inputs"]], ids)
+        self.assertEqual(len(node.sent()), 2)
+        # without a state file: the hint as before
+        node = MockNode(boxes, wallet=[k1])
+        node.send_fails = declined(one)
+        out, err = run(node, "treasury", "--reserve", "0", "--own-box", "--api-key-file", "x", "--send",
+                       stdin_tty=True, answers=["YES"])
+        self.assertEqual(str(err), f"node refused /transactions: HTTP 400: {one}. Run again with --own-box-id BOXID "
+                                   "naming a different box of your own")
+
+    def test_refused_boxes_with_no_count_read_marks_them_all(self):
+        vague = REFUSAL_BOXES.replace("it spends 3 box(es) refused", "it spends box(es) refused")
+        self.assertNotEqual(vague, REFUSAL_BOXES)
+        self.assertIn(kp.REFUSED_MARK, vague)
+        boxes = acc_boxes("treasury", 5)
+        ids = [b["boxId"] for b in boxes]
+        k1 = bx("K1", 2 * N, KEEPER, TIP - 5)
+        path = state_path()
+        node = MockNode(boxes, wallet=[k1])
+        node.send_fails = declined(vague)
+        out, err = self.send(node, path, "--own-box", "--api-key-file", "x")
+        self.assertIn("These boxes and the keeper box are now marked", str(err))
+        self.assertEqual(self.load(path)["funds"]["treasury"], {"last": None, "suspect": ids, "bad_sponsors": [k1["boxId"]]})
+        # with the check path's "Malformed transaction: " before it the mark is found all the same
+        path = state_path()
+        node = MockNode(boxes)
+        node.send_fails = declined("Malformed transaction: " + REFUSAL_BOXES)
+        out, err = self.send(node, path)
+        self.assertIn("These boxes are now marked", str(err))
+        self.assertEqual(self.load(path)["funds"]["treasury"], {"last": None, "suspect": ids, "bad_sponsors": []})
+
+    def test_send_of_refused_boxes_when_the_state_cannot_be_written(self):
+        path = state_path()
+        boxes = acc_boxes("treasury", 5)
+        ids = [b["boxId"] for b in boxes]
+        node = MockNode(boxes)
+        node.send_fails = declined(REFUSAL_BOXES)
+        orig_save, saves = kp.save_state, []
+
+        def save(pth, st):
+            saves.append(pth)
+            if len(saves) == 2:                                  # the save in the handler of the refusal
+                raise OSError(28, "No space left on device")
+            return orig_save(pth, st)
+        self.addCleanup(setattr, kp, "save_state", orig_save)
+        kp.save_state = save
+        out, err = self.send(node, path)
+        self.assertEqual(len(saves), 2)
+        self.assertIsInstance(err, kp.Declined)
+        self.assertEqual(str(err), f"node refused /transactions: HTTP 400: {REFUSAL_BOXES}. The state file {path} could "
+                                   "not be written ([Errno 28] No space left on device): its record of this merge "
+                                   f"stays, so the next run waits until height {TIP + 10} and then marks these boxes")
+        self.assertNotIn("are now marked", str(err))
+        self.assertEqual(self.load(path)["funds"]["treasury"], {
+            "last": {"txid": bid("tx"), "inputs": ids, "keeper_box": None, "built_height": TIP, "last_height": TIP + 10},
+            "suspect": [], "bad_sponsors": []})
+        # the next run waits, as the message says
+        kp.save_state = orig_save
+        node.send_fails = None
+        out, err = self.send(node, path)
+        self.assertIsNone(err, out)
+        self.assertIn(f"can still be mined up to height {TIP + 10}", out)
+        self.assertEqual(len(node.sent()), 1)
+
+    def test_any_other_refusal_only_clears_the_record(self):
+        boxes = acc_boxes("treasury", 5)
+        kb = bx("K", 2 * N, KEEPER, TIP - 5)
+        for extra in ((), ("--own-box", "--api-key-file", "x")):
+            for text in (REFUSAL_COST, REFUSAL_QUOTED, "Malformed transaction"):
+                path = state_path()
+                node = MockNode(boxes, wallet=[kb])
+                node.send_fails = declined(text)
+                out, err = self.send(node, path, *extra)
+                self.assertIs(err, node.send_fails, (extra, text[:40]))         # re-raised unchanged
+                self.assertEqual(self.load(path)["funds"]["treasury"], {"last": None, "suspect": [], "bad_sponsors": []})
+                # without a state file: the same refusal, unchanged
+                node = MockNode(boxes, wallet=[kb])
+                node.send_fails = declined(text)
+                out, err = run(node, "treasury", "--reserve", "0", "--send", *extra, stdin_tty=True, answers=["YES"])
+                self.assertIs(err, node.send_fails)
 
     def test_send_without_answer_keeps_the_record(self):
         path = state_path()
@@ -1638,6 +1916,19 @@ class Main(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("without confirmation", err)
 
+    def test_max_boxes_is_capped(self):
+        n = MockNode([])
+        code, out, err, made = self.main(n, ["lp", "--max-boxes", "191"])
+        self.assertEqual(code, 1)
+        self.assertEqual(err, "keeper: --max-boxes must be at most 190: the node refuses a merge of 197 boxes on cost "
+                              "(relay limit 1,000,000)\n")
+        self.assertEqual((n.calls, made), ([], []), "refused before any node call")
+        self.assertEqual(args("lp", "--max-boxes", "190").max_boxes, 190)
+        self.assertEqual(args("lp").max_boxes, 50)
+        code, out, err, _ = self.main(MockNode(acc_boxes("treasury", 3)), ["treasury", "--reserve", "0",
+                                                                          "--max-boxes", "190"])
+        self.assertEqual(code, 0, err)
+
     def test_min_boxes_below_three_needs_allow_small(self):
         for k in ("1", "2"):
             n = MockNode([])
@@ -1688,9 +1979,17 @@ class Main(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("malformed node reply", err)
 
-    def test_help_marks_max_boxes_provisional(self):
+    def test_help_states_the_max_boxes_limit(self):
         h = kp.parser().format_help()
-        self.assertIn("PROVISIONAL", h)
+        flat = " ".join(h.split())
+        self.assertNotIn("provisional", h.lower())
+        self.assertNotIn("provisional", kp.__doc__.lower())
+        self.assertIn("default 50, at most 190", flat)
+        self.assertIn("the cost grows faster than the box count (about 2.8 times from 100 to 200 boxes), and 50 boxes "
+                      "cost about 153,000 of the 1,000,000 limit", flat)
+        self.assertNotIn("square", flat)
+        self.assertIn("The --fee default is decided (operator, 4 Dec 2026): 0.001 YOLO flat", flat)
+        self.assertIn("The --own-box default (off) is still the operator's open decision.", flat)
         d = kp.parser().parse_args(["treasury"])
         self.assertEqual((d.fee, d.max_boxes, d.min_boxes, d.reserve, d.own_box, d.send, d.scan_limit, d.state_file),
                          ("0.001", 50, 3, 50, False, False, 100000, None))
@@ -1747,6 +2046,48 @@ class Transport(unittest.TestCase):
             kp.Node("http://127.0.0.1:9").call("/transactions", {})
         self.assertNotIsInstance(cm.exception, kp.Declined)
         self.assertIn("cannot reach node", str(cm.exception))
+
+    def test_the_node_s_refusals_come_through_readable(self):
+        # the cost refusal and the refused-boxes refusal are longer than the old 300 characters: kept whole
+        for text in (REFUSAL_COST, REFUSAL_BOXES):
+            self.assertGreater(len(text), 300)
+            self.assertLessEqual(len(text), 400)
+            self.assertEqual(kp.node_message(refusal_body(text)), text)
+        # the refusal that quotes the whole transaction: only the reason after it
+        self.assertGreater(len(REFUSAL_QUOTED), 2000)
+        self.assertTrue(REFUSAL_QUOTED.startswith("Malformed transaction: Transaction ErgoTransaction(id: "))
+        self.assertIn("). ", REFUSAL_QUOTED)
+        self.assertEqual(kp.node_message(refusal_body(REFUSAL_QUOTED)), "the transaction has too high cost 1005744")
+        # the cut is at the end of the quoted transaction, not at the last bracket
+        made_up = REFUSAL_QUOTED + " (limit 1000000)"
+        self.assertTrue(made_up.endswith('}], size: 7371) has too high cost 1005744 (limit 1000000)'))
+        self.assertEqual(kp.node_message(refusal_body(made_up)), "the transaction has too high cost 1005744 (limit 1000000)")
+        # a quoted transaction followed by a reason longer than 300 characters: cut as before, the reason's end kept
+        reason = "has too high cost 1005744 " + "and a long explanation " * 15
+        self.assertGreater(len(reason.strip()), 300)
+        got = kp.node_message(refusal_body(REFUSAL_QUOTED.replace("has too high cost 1005744", reason)))
+        self.assertLessEqual(len(got), 400)
+        self.assertEqual(got[-300:], reason[-300:])
+        # a quoted transaction with nothing after it is withheld
+        self.assertEqual(kp.node_message(refusal_body("Transaction ErgoTransaction(id: x, inputs: [(a)], size: 12)")),
+                         "(message withheld: it quotes the request)")
+        # a text with ErgoTransaction( but no ", size: N)" goes through the other handling
+        self.assertEqual(kp.node_message(refusal_body("Transaction ErgoTransaction(id: x, inputs: [(a)]). reason here")),
+                         "reason here")
+        self.assertEqual(kp.node_message(refusal_body("Transaction ErgoTransaction(id: x, inputs: [(a)])")),
+                         "Transaction ErgoTransaction(id: x, inputs: [(a)])")
+        # the other texts are cut as before
+        self.assertEqual(kp.node_message(b'{"detail": "Request(POST /x) failed"}'),
+                         "(message withheld: it quotes the request)")
+        self.assertEqual(kp.node_message(b'{"detail": "Request(a). reason here"}'), "reason here")
+        self.assertEqual(kp.node_message(json.dumps({"detail": "z" * 500}).encode()), "z" * 400)
+        # through Node.call: a Declined whose text holds the mark the send path looks for
+        kp.OPENER = FakeOpener(refusal_body(REFUSAL_BOXES), code=400)
+        with self.assertRaises(kp.Declined) as cm:
+            kp.Node("http://127.0.0.1:9").call("/transactions", {})
+        self.assertEqual(str(cm.exception), f"node refused /transactions: HTTP 400: {REFUSAL_BOXES}")
+        self.assertIn(kp.REFUSED_MARK, str(cm.exception))
+        self.assertNotIn(kp.REFUSED_MARK, REFUSAL_COST + REFUSAL_QUOTED)
 
     def test_redirect_refused_and_loopback_warning(self):
         with self.assertRaisesRegex(kp.Fail, "redirect"):

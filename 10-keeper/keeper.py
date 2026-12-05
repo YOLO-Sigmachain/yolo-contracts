@@ -42,7 +42,8 @@ be old enough there already, not only in the next block):
   - only boxes with no tokens, no registers and created at least 20,161 blocks before the
     current height qualify;
   - boxes of at least 0.025 YOLO first, oldest creation height first; dust only into room
-    left over; capped by --max-boxes and by the relay size limit (98,304 bytes);
+    left over; capped by --max-boxes (at most 190, for the relay cost limit) and by the relay
+    size limit (98,304 bytes);
   - fewer than --min-boxes boxes of at least 0.025 YOLO: nothing is built, unless
     --allow-small, or the oldest box chosen is within --rent-margin blocks of the one-year
     storage rent age.
@@ -57,7 +58,8 @@ State file (--state-file, needed with --yes): JSON, written owner-only. Just bef
 tool records the merge; a dry run never writes the file. The next run waits (exit 0) while
 that merge can still be mined; once its window has closed with its boxes still unspent, those
 boxes are marked as refused somewhere and its keeper box is never used again: a batch holding
-a marked box is built only with --own-box.
+a marked box is built only with --own-box. A send the node declines because it refused the
+boxes marks them (and its keeper box) at once.
 
 Exit status: 0 when a merge was built (and sent with --send) or when there is nothing to do;
 1 on any error, with the message on stderr (among them: a stale merge of this fund in the
@@ -84,6 +86,13 @@ FEE_ELIGIBLE_MIN = 25_000_000  # feeEligibleMin, 0.025 YOLO
 NODE_MIN_FEE = 1_000_000       # node minimalFeeAmount (application.conf); /transactions/check does not apply it
 FEE_CAP = 10_000_000           # this tool refuses a fee above 0.01 YOLO (a typo guard, as in fundsign.py)
 SIZE_LIMIT = 98_304            # relay size limit, maxTransactionSize (application.conf)
+RELAY_COST_LIMIT = 1_000_000   # relay cost limit, maxTransactionCost (application.conf)
+FEE_OUTPUT_COST = 2_100        # what the node adds per miner fee output when it compares a cost with that limit
+# The node relays a merge of 196 boxes and refuses 197 on cost; 190 leaves a margin.
+MAX_BOXES_LIMIT = 190
+# The node's words when it refuses a transaction because it refused its boxes before: it admits
+# a spend of them only beside a signed plain key box.
+REFUSED_MARK = "refused after a transaction spending them failed"
 MIN_VALUE_PER_BYTE = 360       # Parameters.MinValuePerByteDefault
 RENT_AGE = 1_051_200           # storage rent period, one year of blocks
 MIN_BOX = 1_000_000            # smallest change output this tool creates (as in fundsign.py)
@@ -99,11 +108,19 @@ POOL_PAGE = 100
 POOL_MAX_PAGES = 50
 BYIDS_CHUNK = 500
 
-# Relay cost of a merge, measured on a private chain: {number of accumulation boxes: cost}.
-# EMPTY: no merge has been measured yet. Do not fill it from the forward's numbers (a forward
-# of 189 boxes cost about 1,000,000; the merge is a different path and grows roughly with the
-# square of the box count). --max-boxes 50 is provisional until this table has real entries.
-COST_TABLE = {}
+# Cost of a merge, by layout: {number of accumulation boxes: cost}. Measured 4 Dec 2026 on a
+# private chain (node release 3): the cost the node's pool recorded. When the node compares a
+# cost with the relay limit of 1,000,000 it adds 2,100 for each fee output (a merge has one).
+# 196 boxes is the largest merge the node's check accepted; 197 was refused. The entries for
+# 197, 198 and 200 boxes are the costs the node gave when it refused them.
+COST_TABLE = {
+    "A": {3: 16_728, 5: 21_225, 10: 32_980, 20: 58_680, 30: 87_300, 50: 153_350, 75: 252_375,
+          100: 369_600, 125: 505_200, 150: 659_100, 175: 831_300, 190: 943_290,
+          197: 997_958, 198: 1_005_744, 200: 1_021_600},
+    "B": {1: 14_855, 2: 17_045, 3: 19_261, 50: 156_403, 100: 373_203},
+}
+# a signed box added 2,533, 3,053 and 3,603 at 3, 50 and 100 boxes in the measured merges; 5,000 covers 190
+SIGNED_BOX_COST = 5_000
 
 ID_RE = re.compile(r"[0-9a-f]{64}")
 HEX_RE = re.compile(r"(?:[0-9a-f]{2})+")
@@ -219,8 +236,8 @@ def is_loopback(url):
 
 
 def node_message(body):
-    """The node's error text. Its 400 replies can quote the whole request first, so only the
-    text after the quoted request is kept."""
+    """The node's error text. Its 400 replies can quote the whole request or transaction first,
+    so only the text after the quoted part is kept."""
     try:
         d = json.loads(body)
         d = d.get("detail") or d.get("reason") or ""
@@ -228,12 +245,22 @@ def node_message(body):
         d = body.decode(errors="replace") if isinstance(body, bytes) else str(body)
     if not isinstance(d, str):
         d = json.dumps(d)
+    if "ErgoTransaction(" in d:
+        # "Transaction ErgoTransaction(id: ..., inputs: [...], size: N) has too high cost C":
+        # the reason is what follows the quoted transaction, which ends ", size: N)"
+        ends = list(re.finditer(r", size: \d+\)", d))
+        if ends:
+            tail = d[ends[-1].end():].strip()
+            if not tail:
+                return "(message withheld: it quotes the request)"
+            if len(tail) <= 300:
+                return "the transaction " + tail
     i = d.rfind("). ")
     if i >= 0:
         d = d[i + 3:]
     elif "Request(" in d:
         d = "(message withheld: it quotes the request)"
-    return d[-300:]
+    return d[-400:]
 
 
 class Node:
@@ -700,15 +727,39 @@ def check_raw(box, raw_hex):
         raise Fail(f"the raw bytes of box {bid} name another transaction id or output index; nothing signed")
 
 
-def cost_line(n):
-    if not COST_TABLE:
-        return "not measured yet (no merge has been measured on a private chain; --max-boxes is provisional)"
-    if n in COST_TABLE:
-        return f"ESTIMATE {COST_TABLE[n]:,} (measured for {n} boxes on a private chain; relay limit 1,000,000)"
-    above = sorted(k for k in COST_TABLE if k > n)
-    if above:
-        return f"ESTIMATE at most about {COST_TABLE[above[0]]:,} (measured for {above[0]} boxes; relay limit 1,000,000)"
-    return f"not measured for {n} boxes (the largest measured merge is {max(COST_TABLE)} boxes)"
+def cost_estimate_a(n):
+    """Layout A's cost for n boxes from COST_TABLE["A"]: (word, cost, why), or None above the
+    largest measured count. Between two measured counts the line between them, rounded up (the
+    cost grows faster than the box count, so the line errs high)."""
+    t = COST_TABLE["A"]
+    if n in t:
+        return "", t[n], f"measured for {n} boxes on a private chain, 4 Dec 2026"
+    lo = max((k for k in t if k < n), default=None)
+    hi = min((k for k in t if k > n), default=None)
+    if hi is None:
+        return None
+    if lo is None:
+        return "at most about ", t[hi], f"measured for {hi} boxes, the smallest measured merge"
+    cost = t[lo] - (-(t[hi] - t[lo]) * (n - lo) // (hi - lo))
+    return "about ", cost, f"between the measured {lo} and {hi} boxes"
+
+
+def cost_line(n, layout="A"):
+    """The merge's cost for n accumulation boxes in layout "A" or "B", from the measured table,
+    and what the node compares with its relay limit (that cost plus one fee output)."""
+    t = COST_TABLE[layout]
+    if n in t:
+        word, cost, why = "", t[n], f"measured for {n} boxes on a private chain, 4 Dec 2026"
+    else:
+        est = cost_estimate_a(n)
+        if est is None:
+            return f"not measured for {n} boxes (the largest measured merge is {max(COST_TABLE['A'])} boxes)"
+        word, cost, why = est
+        if layout == "B":
+            word, cost, why = word or "about ", cost + SIGNED_BOX_COST, why + f", plus {SIGNED_BOX_COST:,} for the signed box"
+    total = cost + FEE_OUTPUT_COST
+    return (f"ESTIMATE {word}{cost:,} ({why}); with {FEE_OUTPUT_COST:,} for the fee output that is {total:,} of the "
+            f"relay limit {RELAY_COST_LIMIT:,}")
 
 
 # ---------------------------------------------------------------- keeper box
@@ -728,7 +779,8 @@ def pick_keeper_box(node, need, wanted=None, acc_tree=None, bad=()):
 
     if wanted:
         if wanted in bad:
-            raise Fail(f"box {wanted} was the keeper box of a merge that was not mined within its window; a node "
+            raise Fail(f"box {wanted} was the keeper box of a merge that was not mined within its window, or that the "
+                       "node declined for refused boxes; a node "
                        "that refused that merge refuses this box too: choose another box with --own-box-id")
         b = node.box(wanted)
         if not b:
@@ -971,7 +1023,8 @@ def plan(node, fund, tree, a, st=None, start=False):
                          f"left out: {short}). A smaller merge needs --allow-small."]}
     sus = [b["boxId"] for b in chosen if b["boxId"] in set(fst["suspect"])]
     if sus and not a.own_box:
-        raise Fail(f"{head} {len(sus)} box(es) of this batch were in a merge that was not mined within its window; "
+        raise Fail(f"{head} {len(sus)} box(es) of this batch were in a merge that was not mined within its window, "
+                   "or that the node declined because it had refused them; "
                    "a node that refused them admits them only beside a signed plain key box: rerun with --own-box "
                    "--api-key-file FILE (or --own-box-id BOXID); nothing built.")
     keeper = None
@@ -1008,7 +1061,7 @@ def summary(node, fund, tree, f, sel, a, near_rent, oldest):
         L.append("  keeper box        none")
     L.append(f"  size              {f['size']:,} bytes, computed (relay limit {SIZE_LIMIT:,})"
              + ("; the keeper's signature counted at 56 bytes" if f["keeper_in"] is not None else ""))
-    L.append(f"  cost              {cost_line(f['boxes'])}")
+    L.append(f"  cost              {cost_line(f['boxes'], 'B' if f['keeper_in'] is not None else 'A')}")
     L.append(f"  built at height   {f['height']}; every output dated {f['height']}; it can be mined at heights "
              f"{f['height'] + 1} to {f['last_height']}")
     if sel["eligible"] < a.min_boxes:
@@ -1132,11 +1185,12 @@ def run_locked(node, a):
     checked = node.call("/transactions/check", signed)
     f = p["fig"]
     fs = st["funds"][a.fund] if st is not None else None
+    acc_ids = [b["boxId"] for b in p["inputs"] if b["ergoTree"] == tree]
+    kid = p["keeper"]["boxId"] if p["keeper"] else None
     if fs is not None:
         # the record is written before the send: a send whose record is lost is sent again
         fs["last"] = {
-            "txid": str(checked), "inputs": [b["boxId"] for b in p["inputs"] if b["ergoTree"] == tree],
-            "keeper_box": p["keeper"]["boxId"] if p["keeper"] else None,
+            "txid": str(checked), "inputs": acc_ids, "keeper_box": kid,
             "built_height": f["height"], "last_height": f["last_height"]}
         try:
             save_state(a.state_file, st)
@@ -1144,14 +1198,44 @@ def run_locked(node, a):
             raise Fail(f"merge {checked}: the state file {a.state_file} could not be written ({e}); nothing sent")
     try:
         sent = node.call("/transactions", signed)
-    except Declined:
+    except Declined as e:
+        text = str(e)
+        refused = REFUSED_MARK in text
+        count = re.search(r"it spends (\d+) box\(es\) refused", text)
+        # in layout B the keeper box is signed plain P2PK, so a refusal proves the keeper box is refused;
+        # with a count of 1 no accumulation box is
+        only_keeper = refused and kid is not None and count is not None and int(count.group(1)) == 1
+        saved, save_err, last_height = True, None, None
         if fs is not None:
+            last_height = fs["last"]["last_height"]
+            if refused:
+                # the node refused these boxes before: mark them as a merge not mined would be
+                if not only_keeper:
+                    fs["suspect"] += [x for x in acc_ids if x not in fs["suspect"]]
+                if kid and kid not in fs["bad_sponsors"]:
+                    fs["bad_sponsors"].append(kid)
             fs["last"] = None
             try:
                 save_state(a.state_file, st)
-            except (OSError, Fail):
-                pass
-        raise
+            except (OSError, Fail) as err:
+                saved, save_err = False, err
+        if not refused:
+            raise
+        if fs is None:
+            more = ("Run again with --own-box-id BOXID naming a different box of your own" if kid else
+                    "Run again with --own-box --api-key-file FILE")
+        elif not saved:
+            more = (f"The state file {a.state_file} could not be written ({save_err}): its record of this merge "
+                    f"stays, so the next run waits until height {last_height} and then marks these boxes")
+        elif only_keeper:
+            more = (f"The keeper box is now marked in {a.state_file}; run again with --own-box-id BOXID naming a "
+                    "different box of your own")
+        elif kid:
+            more = (f"These boxes and the keeper box are now marked in {a.state_file}; run again with --own-box-id "
+                    "BOXID naming a different box of your own")
+        else:
+            more = f"These boxes are now marked in {a.state_file}; run again with --own-box --api-key-file FILE"
+        raise Declined(text + ("" if text.endswith(".") else ".") + " " + more) from e
     except Fail as e:
         raise Fail(f"{e}. The outcome of the send is unknown"
                    + (f"; the record of merge {checked} was kept in {a.state_file}" if fs is not None else "") + ".")
@@ -1178,10 +1262,12 @@ def run_locked(node, a):
 
 def parser():
     ap = argparse.ArgumentParser(prog="keeper.py", description=__doc__.split("\n\n")[0],
-                                 epilog="Defaults for --fee, --own-box and --max-boxes are provisional: the fee per "
-                                        "merge and whether the keeper always brings its own box are the operator's "
-                                        "decisions, and --max-boxes 50 stands until a merge's cost is measured on a "
-                                        "private chain. See the module docstring for the whole rule.")
+                                 epilog="The --fee default is decided (operator, 4 Dec 2026): 0.001 YOLO flat, the "
+                                        "node's minimum; it goes to the block's miner out of the merged value, up to "
+                                        "the contract's ceiling (0.0005 YOLO for each box of at least 0.025 YOLO "
+                                        "beyond the first); with --own-box the keeper box pays any rest. The "
+                                        "--own-box default (off) is still the operator's open decision. See the "
+                                        "module docstring for the whole rule.")
     ap.add_argument("fund", choices=["treasury", "lp"], help="which fund's accumulation boxes to merge")
     ap.add_argument("--node", default="http://127.0.0.1:9153", help="the node's API address (default %(default)s)")
     ap.add_argument("--api-key-file", help="file holding the node API key; needed only with --own-box")
@@ -1192,8 +1278,10 @@ def parser():
                     "signed by the wallet (layout B). Off by default (layout A, unsigned)")
     ap.add_argument("--own-box-id", metavar="BOXID", help="the wallet box to add (implies --own-box; default: the "
                     "smallest usable one)")
-    ap.add_argument("--max-boxes", type=int, default=50, help="most accumulation boxes in one merge (default 50; "
-                    "PROVISIONAL until a merge's cost is measured on a private chain)")
+    ap.add_argument("--max-boxes", type=int, default=50, help="most accumulation boxes in one merge (default 50, "
+                    f"at most {MAX_BOXES_LIMIT}: the cost grows faster than the box count (about 2.8 times from 100 "
+                    f"to 200 boxes), and 50 boxes cost "
+                    f"about 153,000 of the {RELAY_COST_LIMIT:,} limit)")
     ap.add_argument("--min-boxes", type=int, default=3, help="build only when at least this many boxes of at least "
                     "0.025 YOLO qualify (default 3: the fewest that pay the 0.001 fee; below 3 needs --allow-small). "
                     "Qualifying: no tokens, no registers, created at least 20,161 blocks before the current height")
@@ -1233,6 +1321,9 @@ def check_args(a):
     if a.min_boxes < 3 and not a.allow_small:
         raise Fail("--min-boxes below 3 needs --allow-small: a merge of fewer than three boxes of at least 0.025 YOLO "
                    "cannot pay the node's minimum fee from the fund, so the keeper box pays for it")
+    if a.max_boxes > MAX_BOXES_LIMIT:
+        raise Fail(f"--max-boxes must be at most {MAX_BOXES_LIMIT}: the node refuses a merge of 197 boxes on cost "
+                   f"(relay limit {RELAY_COST_LIMIT:,})")
     if a.max_boxes < a.min_boxes and not a.allow_small:
         raise Fail("--max-boxes is below --min-boxes, so nothing could ever be merged")
     if a.own_box_id:
