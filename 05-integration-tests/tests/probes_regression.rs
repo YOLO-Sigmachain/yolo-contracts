@@ -5,6 +5,8 @@
 //! 100 YOLO), and the merge
 //! cooldown is 20,160 blocks, so those outputs are built at the context height and
 //! the payouts leave the 100 YOLO floor.
+//! v2.3: the fund delay is 9,360 blocks (was 8,640), so the boundary and honest
+//! controls below move to approval + 9,360 and approval + 9,361.
 //!
 //! Each "genuine" case was an attack that the review reproduced; here it must be
 //! rejected. Each "control" case keeps its role. Where the honest shape had to
@@ -68,7 +70,7 @@ fn show(label: &str, r: &Result<SigmaBoolean, String>) -> &'static str {
 }
 const N: u64 = 1_000_000_000;
 const MIN: u64 = 1_000_000;
-const D: i64 = 8_640;
+const D: i64 = 9_360; // fund delay, timelockBlocks (v2.3, was 8_640)
 /// v2.0 trees are compiled with these NFT ids; the probes' nft(7) / nft(9) are now
 /// just foreign tokens.
 const TNFT: u8 = 0xAA;
@@ -222,7 +224,7 @@ fn f004_migration_approve_cancel_execute_without_waiting() {
     let commit = th(&target_tree);
     // v2.0 migration approval records the target hash in R4, R6 empty, R7 0.
     let gb = |r5: i64, r8: i64| mk(tg.clone(), 500 * N, vec![nft(TNFT)], tg_regs4(commit.clone(), r5, vec![], 0, r8), 0);
-    let h = 10_000i64; // above 8,640, as the finding requires
+    let h = 10_000i64; // above the delay (9,360 since v2.3), as the finding requires
     // v2.1: governance successors are created at h.
     let gbo = |r5: i64, r8: i64| mk_at(tg.clone(), 500 * N, vec![nft(TNFT)], tg_regs4(commit.clone(), r5, vec![], 0, r8), h as u32);
     // step 1: migration approval at h  (R8 0 -> 2, R5 = h)
@@ -233,10 +235,10 @@ fn f004_migration_approve_cancel_execute_without_waiting() {
     let r = red(&tg, &ctx(0, &[gb(h, 2)], &[target.clone(), any_out(MIN, 1)], h));
     assert_eq!(show("F-004 control: execute right after approval at h=10000", &r), "FALSE");
     let r = red(&tg, &ctx(0, &[gb(h, 2)], &[target.clone(), any_out(MIN, 1)], h + D));
-    assert_eq!(show("F-004 control: execute at approval + 8640 (boundary)", &r), "FALSE");
+    assert_eq!(show("F-004 control: execute at approval + 9360 (boundary)", &r), "FALSE");
     // CONTROL (honest): execute after the delay passes
     let r = red(&tg, &ctx(0, &[gb(h, 2)], &[target.clone(), any_out(MIN, 1)], h + D + 1));
-    assert_eq!(show("F-004 control: execute at approval + 8641 (honest)", &r), "SIGMA");
+    assert_eq!(show("F-004 control: execute at approval + 9361 (honest)", &r), "SIGMA");
     // step 2 GENUINE: cancellation at h keeping R8 = 2 -> now FALSE
     let r = red(&tg, &ctx(0, &[gb(h, 2)], &[gbo(0, 2), any_out(MIN, 1)], h));
     assert_eq!(show("F-004 step 2 cancellation at h=10000 keeping R8=2", &r), "FALSE");
@@ -344,9 +346,9 @@ fn f005_whitelist_update_then_spend_same_height() {
     // step 2 GENUINE: spend everything but the floor to the new entry, same height -> now FALSE
     let spend = |hh: i64| red(&lf, &ctx(0, &[lf_box(&lf, 500 * N, &new, 0, 0)], &[lf_out(&lf, 100 * N, &new, hh), any_out(400 * N, 1)], hh));
     assert_eq!(show("F-005 step 2 spend of all but the floor to the new entry at h=20000", &spend(h)), "FALSE");
-    assert_eq!(show("F-005 step 2 at h + 8640", &spend(h + D)), "FALSE");
+    assert_eq!(show("F-005 step 2 at h + 9360", &spend(h + D)), "FALSE");
     // CONTROL (honest): the same spend after the per-entry delay passes
-    assert_eq!(show("F-005 control: same spend at h + 8641", &spend(h + D + 1)), "SIGMA");
+    assert_eq!(show("F-005 control: same spend at h + 9361", &spend(h + D + 1)), "SIGMA");
     // GENUINE variant: add the entry with an old height instead of now -> FALSE at the update
     let backdated = vec![(vec![1u8; 32], 0i64), (dest, 1)];
     let r = red(&lf, &ctx(0, &[lf_box(&lf, 500 * N, &old, 0, 0)], &[lf_out(&lf, 500 * N, &backdated, h)], h));

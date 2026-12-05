@@ -12,8 +12,8 @@ This document explains, transaction by transaction, how the five launch contract
 - Genesis holds three contract boxes, each with a one-unit NFT: the emission box (177,291,250 YOLO, the value the schedule is built for and the one in the node's devnet config), the treasury fund box and the LP fund box (at least 100 YOLO each). The genesis state also holds Ergo's no-premine box.
 - Every block up to the final reward (about 25 years) spends the emission box. The miner gets 93 parts in 100, locked for 2,880 blocks (about one day). The treasury accumulation script gets 4 and the LP accumulation script gets 3. The first blocks pay 34.875, 1.5 and 1.125 of a 37.5 YOLO reward.
 - Accumulation boxes need no signature. Anyone may merge old ones. Moving them into a fund box needs two of the three signers.
-- Apart from a migration (below), money leaves the treasury only as one recorded payment at a time, payable 8,641 to 28,800 blocks after it is recorded (72 hours to 10 days).
-- Apart from a migration (below), money leaves the LP fund only to destinations on its whitelist, and only once an entry is more than 8,640 blocks (72 hours) old. Entries can never be removed while the fund stays at this contract.
+- Apart from a migration (below), money leaves the treasury only as one recorded payment at a time, payable 9,361 to 29,520 blocks after its recorded height (78 hours to about 10 days). The recorded height may be up to 720 blocks below the block that includes it, so the wait after inclusion is at least 8,640 blocks (72 hours).
+- Apart from a migration (below), money leaves the LP fund only to destinations on its whitelist, and only once an entry's recorded height is more than 9,360 blocks (78 hours) old, which is at least 8,640 blocks (72 hours) after the block that added it. Entries can never be removed while the fund stays at this contract.
 - Both funds use the same three keys, two of which must sign every action. Payments and spends cannot take a fund box below 100 YOLO.
 
 ## How value moves
@@ -161,7 +161,7 @@ flowchart LR
 
 ### Treasury: approve a payment
 
-Two signers record one payment: a recipient script, an amount, a hash binding the two, and the current height. Only one payment can be recorded at a time, and only while the treasury is in the normal state. The recorded height must be within 10 blocks of the block that includes the transaction, so both signers must finish the round within about 5 minutes. Afterwards the treasury box shows the recorded payment; nothing has been paid yet.
+Two signers record one payment: a recipient script, an amount, a hash binding the two, and the current height. Only one payment can be recorded at a time, and only while the treasury is in the normal state. The recorded height must be within 720 blocks of the block that includes the transaction (about 6 hours, the same limit as every other signed action). Afterwards the treasury box shows the recorded payment; nothing has been paid yet.
 
 ```mermaid
 %% approve · treasury_governance.es path 1 · fundsign.py build treasury approve
@@ -186,11 +186,11 @@ flowchart LR
 | What the contract checks | |
 |---|---|
 | Before | state 0 (normal) and nothing recorded (R5 = 0) |
-| O0 | at the fund script with the NFT, value at least the old value; R8 = 0; R5 above 0 and within the last 10 blocks; R4 = blake2b256 of R6 followed by R7 as 8 bytes |
+| O0 | at the fund script with the NFT, value at least the old value; R8 = 0; R5 above 0 and within the last 720 blocks; R4 = blake2b256 of R6 followed by R7 as 8 bytes |
 
 ### Treasury: execute the payment
 
-After the wait, two signers pay the recorded payment. It can be included from 8,641 blocks after the recorded height up to 28,800 blocks after it (72 hours to 10 days); after that it can only be cancelled. The fee comes out of the treasury, so the treasury box is the only input. The recipient should see a new box at their address holding the amount.
+After the wait, two signers pay the recorded payment. It can be included from 9,361 blocks after the recorded height up to 29,520 blocks after it (78 hours to about 10 days); after that it can only be cancelled. The fee comes out of the treasury, so the treasury box is the only input. The recipient should see a new box at their address holding the amount.
 
 ```mermaid
 %% execute · treasury_governance.es path 2 · fundsign.py build treasury execute
@@ -278,7 +278,7 @@ flowchart LR
 
 ### LP fund: add destinations to the whitelist
 
-Two signers add one or more destinations to the LP fund's whitelist. Each entry is the blake2b256 hash of a destination script and the height it was added, and it becomes usable 8,641 blocks later (72 hours). Entries can never be removed or changed, and the list holds at most 64 entries. As with a treasury approval, the recorded height must be within 10 blocks of inclusion, so both signers work through the round together.
+Two signers add one or more destinations to the LP fund's whitelist. Each entry is the blake2b256 hash of a destination script and the height it was added, and it becomes usable 9,361 blocks after that height (78 hours). Entries can never be removed or changed, and the list holds at most 64 entries. As with a treasury approval, the recorded height must be within 720 blocks of inclusion.
 
 ```mermaid
 %% whitelist-add · lp_fund.es path 2 · fundsign.py build lp whitelist-add
@@ -304,11 +304,11 @@ flowchart LR
 |---|---|
 | Before | not frozen |
 | O0 | kept (fund script, NFT, value at least the old value); R5, R6, R7 unchanged; the old list is an unchanged prefix of the new one |
-| New entries | at least one; each a 32-byte hash with a height above 0 and within the last 10 blocks; 64 entries at most in all |
+| New entries | at least one; each a 32-byte hash with a height above 0 and within the last 720 blocks; 64 entries at most in all |
 
 ### LP fund: spend to a listed destination
 
-Two signers pay an amount to a destination whose whitelist entry is more than 8,640 blocks old. There is no further wait and no per-payment approval: once an entry has matured, a spend to it needs only two signatures. The fee comes out of the fund, and the fund box must keep at least 100 YOLO. The destination should see a new box holding the amount.
+Two signers pay an amount to a destination whose whitelist entry's recorded height is more than 9,360 blocks old. There is no further wait and no per-payment approval: once an entry has matured, a spend to it needs only two signatures. The fee comes out of the fund, and the fund box must keep at least 100 YOLO. The destination should see a new box holding the amount.
 
 ```mermaid
 %% spend · lp_fund.es path 1 · fundsign.py build lp spend
@@ -332,11 +332,11 @@ flowchart LR
 |---|---|
 | Before | not frozen |
 | O0 | at the fund script with the NFT, registers unchanged, value at least 100 YOLO (or the old value if lower) |
-| Every later output | either at a script whose hash is a whitelist entry added more than 8,640 blocks ago, or a miner fee output of at most 0.01 YOLO; at most one fee output |
+| Every later output | either at a script whose hash is a whitelist entry whose recorded height is more than 9,360 blocks ago, or a miner fee output of at most 0.01 YOLO; at most one fee output |
 
 ### Migration (in the contracts, not signed by the tool)
 
-Both fund contracts have a migration path: two signers record the hash of a target script, and after the same 8,640-block wait and inside the same 20,160-block window, two signers may move the fund box, NFT included, to that script, keeping all but at most 0.001 YOLO. A recorded migration approval can be cancelled (treasury `cancel`, LP `cancel`). `fundsign.py` refuses to sign a migration approval or a migration; it signs only the cancel. No tool builds a migration, so the diagram is taken from the contract.
+Both fund contracts have a migration path: two signers record the hash of a target script, and after the same 9,360-block wait and inside the same 20,160-block window, two signers may move the fund box, NFT included, to that script, keeping all but at most 0.001 YOLO. A recorded migration approval can be cancelled (treasury `cancel`, LP `cancel`). `fundsign.py` refuses to sign a migration approval or a migration; it signs only the cancel. No tool builds a migration, so the diagram is taken from the contract.
 
 ```mermaid
 %% migration execute · treasury_governance.es path 8 · lp_fund.es path 8 · taken from the contract, no builder
@@ -356,7 +356,7 @@ flowchart LR
 
 | What the contract checks | |
 |---|---|
-| Approval | state 0 (treasury: nothing recorded either); flag set to 2, the approval height within the last 10 blocks, a 32-byte target script hash recorded |
+| Approval | state 0 (treasury: nothing recorded either); flag set to 2, the approval height within the last 720 blocks, a 32-byte target script hash recorded |
 | Execute | flag 2; height inside the same window as a payment; O0's script hash equals the recorded hash; O0 holds the fund NFT at tokens(0); O0 value at least the old value minus 0.001 YOLO |
 | Arrival | to another script, O0's state and approval-height registers must be 0 or absent; to the same script, O0 arrives in the normal state with nothing recorded |
 
@@ -373,15 +373,15 @@ All block counts at 30 second blocks.
 | Merge cooldown | more than 20,160 blocks since the box was created | accumulation `cooldownBlocks` | 7 days |
 | Merge fee | up to 0.0005 YOLO per box merged beyond the first, counting boxes of at least 0.025 YOLO | accumulation `mergeFeePerBox`, `feeEligibleMin` (v2.3) | |
 | Merged box creation height | within 10 blocks of inclusion, so a merged box can be merged again after 20,150 | accumulation contracts | 5 minutes |
-| Fund wait | 8,640 blocks; usable from the 8,641st | fund `timelockBlocks` | 72 hours |
-| Treasury payment window, both migration windows | 20,160 blocks after the wait, so up to 28,800 after the recorded height | fund `windowBlocks` | 7 days, 10 days in all |
-| Recorded height slack | within 10 blocks of inclusion | fund `heightSlack` | 5 minutes |
+| Fund wait | 9,360 blocks after the recorded height; usable from the 9,361st, so at least 8,640 blocks after inclusion | fund `timelockBlocks` | 78 hours, at least 72 hours after inclusion |
+| Treasury payment window, both migration windows | 20,160 blocks after the wait, so up to 29,520 after the recorded height | fund `windowBlocks` | 7 days, about 10 days in all |
+| Recorded height slack | within 720 blocks of inclusion | fund `heightSlack` | 6 hours |
 | Signing window | fund box copy created no more than 720 blocks before inclusion | fund `signWindow` | 6 hours |
 | Fund floor | 100 YOLO, or the current value if already lower | fund `fundFloor` | |
 | Fee paid by the fund | at most 0.01 YOLO, one output | treasury `feeCap`, LP `spendFeeCap` | |
 | Migration value slack | 0.001 YOLO | fund `migrationFeeCap` | |
 | Whitelist size | 64 entries | LP `maxWhitelist` | |
-| Genesis whitelist entries | height 0, usable from block 8,641 | node `YoloGenesis.scala`, `lp_fund.es` | 72 hours after genesis |
+| Genesis whitelist entries | height 0, usable from block 9,361 | node `YoloGenesis.scala`, `lp_fund.es` | 78 hours after genesis |
 | Storage rent age | 1,051,200 blocks unmoved | node `Constants.StoragePeriod` | about 1 year |
 | Tool defaults | fee 0.002 YOLO, 50 boxes per forward, skip boxes below 0.01 YOLO | `fundsign.py` | |
 
@@ -389,7 +389,7 @@ All block counts at 30 second blocks.
 
 - **Two of three, same keys for both funds.** Every fund action needs two of the three keys, and the treasury and LP fund contracts hold the same three. Today these are the public test keys; they must be replaced before genesis. The node's start-up check refuses these three public test keys in either fund contract unless `allowTestSignerKeys = true`, a setting only the devnet config uses; with it set, the node logs an error at every start.
 - **Who pays the fee.** The proposer pays from a plain key box for forward, freeze, unfreeze, approve, cancel and whitelist-add. The fund pays for treasury execute and LP spend. `cosign` refuses if the second signer's wallet could sign the fee box.
-- **How long a round may take.** Approve and whitelist-add must reach a block within 10 blocks (about 5 minutes) of being built. Other actions have 720 blocks (about 6 hours); execute also stops at the end of its window.
+- **How long a round may take.** Every action, approve and whitelist-add included, must reach a block within 720 blocks (about 6 hours) of being built; execute also stops at the end of its window. Whoever holds a fully signed approve or whitelist-add can broadcast it until that deadline. To withdraw it sooner, two signers move the fund box first (a forward, or any other action), which makes the signed transaction invalid; a treasury approval that has landed can still be cancelled, a whitelist entry that has landed can never be removed.
 - **Forwards grow in cost faster than in size.** Each accumulation box's script reads every input of the transaction, so the cost of a forward grows roughly with the square of the number of boxes. On a test chain on 24 November 2026, at the launch settings (relay cost limit 1,000,000, block cost limit 1,500,000), a forward of 189 boxes confirmed for each fund, and one of 190 boxes was refused at cost 1,004,788. The relay limit is `maxTransactionCost` in `yolo-testnet.conf`. The tool forwards up to 50 by default (`--max-boxes`).
 - **The box count grows by 2,880 a day per fund.** Each block adds one box to each accumulation script. A keeper merge turns old boxes into one, and a merged box can be forwarded at once, because forwarding has no cooldown.
 - **Dust is skipped.** `forward` skips boxes below 0.01 YOLO by default (`--min-box`), which is below every block share: the LP share at the 4.6875 YOLO floor is 0.140625 YOLO, and the final LP share, on a last box of 1.5625 YOLO, is 0.046875 YOLO.
@@ -432,7 +432,7 @@ Guards the treasury box, identified by the treasury NFT at tokens(0). Every path
 | R7 | `Long` | payment amount in nanocoins; 0 during a migration approval |
 | R8 | `Long` | state: 0 normal, 1 frozen, 2 migration approved |
 
-Constants: three signer keys, threshold 2; `treasuryNftId`; `timelockBlocks` 8,640; `windowBlocks` 20,160; `heightSlack` 10; `signWindow` 720; `feeCap` 0.01 YOLO; `migrationFeeCap` 0.001 YOLO; `fundFloor` 100 YOLO; the standard miner fee script.
+Constants: three signer keys, threshold 2; `treasuryNftId`; `timelockBlocks` 9,360; `windowBlocks` 20,160; `heightSlack` 720; `signWindow` 720; `feeCap` 0.01 YOLO; `migrationFeeCap` 0.001 YOLO; `fundFloor` 100 YOLO; the standard miner fee script.
 Paths: 1 approval; 2 execution; 3 cancellation; 4 consolidation, used by forwards; 5 freeze; 6 unfreeze; 7 migration approval; 8 migration execute, to this script or another.
 
 ### LP fund: `03-lp-fund-tests/lp_fund.es`
@@ -446,7 +446,7 @@ Guards the LP fund box, identified by the LP NFT at tokens(0). Every path needs 
 | R6 | `Long` | migration approval height, 0 when none |
 | R7 | `Coll[Byte]` | migration target script hash; 32 zero bytes at genesis |
 
-Constants: three signer keys (the same as the treasury's), threshold 2; `lpNftId`; `timelockBlocks` 8,640; `windowBlocks` 20,160; `heightSlack` 10; `signWindow` 720; `maxWhitelist` 64; `fundFloor` 100 YOLO; `migrationFeeCap` 0.001 YOLO; `spendFeeCap` 0.01 YOLO; the standard miner fee script.
+Constants: three signer keys (the same as the treasury's), threshold 2; `lpNftId`; `timelockBlocks` 9,360; `windowBlocks` 20,160; `heightSlack` 720; `signWindow` 720; `maxWhitelist` 64; `fundFloor` 100 YOLO; `migrationFeeCap` 0.001 YOLO; `spendFeeCap` 0.01 YOLO; the standard miner fee script.
 Paths: 1 spend; 2 whitelist update; 3 consolidation, used by forwards; 4 freeze; 5 unfreeze; 6 migration approval; 7 migration cancel; 8 migration execute, to this script or another.
 
 ## How to check this yourself
@@ -461,6 +461,6 @@ Paths: 1 spend; 2 whitelist update; 3 consolidation, used by forwards; 4 freeze;
 
 The Rust suites run with `cargo test --release -- --nocapture` in each test folder (as given in `01-emission-tests/README.md`; needs Rust 1.85 or later). They load the compiled trees from the `trees/` folders of `01-emission-tests`, `02-treasury-tests` and `03-lp-fund-tests`, which are built with test NFT ids; the integration suite also loads one DAO contract tree from `05-integration-tests/trees`.
 
-The two accumulation contracts are at v2.3 and their trees in `02-treasury-tests/trees` and `03-lp-fund-tests/trees` match the sources (`gen_trees.py --check` passes). The merge fee is tested by `v23_merge_fee` in `treasury_test.rs` and `lp_fund_test.rs`. With the test NFT ids the two hashes the genesis emission box carries are R4 `2edb63d22a4d06e8ca2d5651709de39f54f7713fd533808bc504f6bac77952a8` and R5 `f71a26ce0691b2552ab9e1affa64fe9470e04d15ad60e3d68aaea86b2cf98d74`; both change when the real NFT ids are set.
+The two fund contracts are at v2.3 (recorded heights within 720 blocks, a 9,360-block wait); their boundary tests are the `phase12_v23` modules in `treasury_test.rs` and `lp_fund_test.rs`. The two accumulation contracts are at v2.3 and their trees in `02-treasury-tests/trees` and `03-lp-fund-tests/trees` match the sources (`gen_trees.py --check` passes). The merge fee is tested by `v23_merge_fee` in `treasury_test.rs` and `lp_fund_test.rs`. With the test NFT ids the two hashes the genesis emission box carries are R4 `2edb63d22a4d06e8ca2d5651709de39f54f7713fd533808bc504f6bac77952a8` and R5 `f71a26ce0691b2552ab9e1affa64fe9470e04d15ad60e3d68aaea86b2cf98d74`; both change when the real NFT ids are set.
 
 To compile the five contracts and compare them with those trees, run `python3 gen_trees.py --check` in `05-integration-tests/compile`. It needs scala-cli and a JVM and talks to no node. `python3 gen_trees.py --ids EMISSION=<id> TREASURY=<id> LP=<id>` compiles with real NFT ids and prints the trees and the two hashes for the emission box's R4 and R5, without writing anything.

@@ -37,10 +37,10 @@ For a `whitelist-add`, give `show`, `cosign` and `finish` one `--expect-dest ADD
 |---|---|---|---|
 | both | `forward [--min-box N]` | Moves accumulation boxes (each block's share) into the fund box. Boxes below N YOLO (default 0.01) are skipped. The smallest block share in the schedule is 0.046875 YOLO | proposer |
 | both | `freeze`, `unfreeze` | Stops or restarts the fund | proposer |
-| treasury | `approve --to A --amount N` | Records a payment. It can be paid 8,641 blocks later (72 hours) and for 20,160 blocks after that | proposer |
+| treasury | `approve --to A --amount N` | Records a payment at the current height. It can be paid from 9,361 blocks after that height (about 78 hours) and for 20,160 blocks after that | proposer |
 | treasury | `cancel` | Clears the recorded payment, or a recorded migration approval | proposer |
 | treasury | `execute` | Pays the recorded payment | fund |
-| lp | `whitelist-add --dest A` | Adds a destination. Usable 8,641 blocks later. It can never be removed | proposer |
+| lp | `whitelist-add --dest A` | Adds a destination, stamped with the current height. Usable from 9,361 blocks after that height. It can never be removed | proposer |
 | lp | `spend --to A --amount N` | Pays a destination that has been on the list long enough | fund |
 | lp | `cancel` | Clears a recorded migration approval | proposer |
 
@@ -54,11 +54,15 @@ Every summary ends with the height by which the transaction must be in a block.
 
 - Most actions: 720 blocks, about 6 hours.
 - `execute`: 720 blocks, or the end of the payment window if that comes first. It cannot be built or signed before the wait is over.
-- `approve` and `whitelist-add`: **10 blocks, about 5 minutes at 30 second blocks.** The contract only accepts a recorded height within 10 blocks of the block that includes it. Both signers must be online together and work through steps 1 to 5 at once. If it expires, build it again.
+- `approve` and `whitelist-add`: 720 blocks after the height they record, about 6 hours. The contract accepts a recorded height up to 720 blocks below the block that includes it. The tool records the height the chain is at when it builds, so the wait after the transaction is mined is between 8,640 and 9,360 blocks (72 to 78 hours).
+
+Whoever holds `NAME.signed.json` can broadcast it until its deadline. To withdraw a signed transaction before its deadline, two signers move the fund box first (a forward, or any other action); that makes the signed file invalid. A treasury approval that has landed can be cancelled; a whitelist entry that has landed can never be removed.
+
+This version of the tool matches fund contracts v2.3 (recorded heights within 720 blocks, a delay of 9,360 blocks). Funds on contracts v2.2, which allow only 10 blocks for `approve` and `whitelist-add` and wait 8,640 blocks, need the tool as it was before v2.3; this version reads the timing constants from the genesis fund scripts and refuses to run against them. It also refuses a fund box that is no longer at its genesis fund script, as after a migration. This is a version check, not a security check: it tells contract v2.3 from another version by the two timing constants only, and it does not prove the script is the audited one. The node's own tree pins hold the fund scripts at genesis, and a node you do not control can show you anything.
 
 ## What was tested
 
-On two-node devnets with the launch contracts, 2026-11-15, after the review fixes:
+On two-node devnets with the launch contracts of that date (an 8,640-block wait, 10 blocks for `approve` and `whitelist-add`), 2026-11-15, after the review fixes:
 
 | Action | Test keys from a file | Keys held in the node wallets |
 |---|---|---|
@@ -70,7 +74,7 @@ On two-node devnets with the launch contracts, 2026-11-15, after the review fixe
 
 Refused, as intended: an early payout, a spend to an unlisted or not yet usable destination, the same key signing twice, a proposal swapped after commit, a freeze altered to also pay out, a node with no signer key, a whitelist addition without `--expect-dest`, and a second signer whose node is behind.
 
-Offline tests: `python3 -I test_fundsign.py` (66 tests).
+Offline tests: `python3 -I test_fundsign.py` (88 tests).
 
 Not yet tested: real 30 second block timing, signers on separate machines, and LP migration cancel on a node.
 

@@ -1,6 +1,6 @@
 {
   // ================================================================
-  // LP FUND GOVERNANCE CONTRACT v2.2
+  // LP FUND GOVERNANCE CONTRACT v2.3
   // ================================================================
   // Governs the 3% LP / market-making share of emission. Funds leave
   // only to whitelisted script hashes, each usable only after a delay
@@ -34,6 +34,16 @@
   // migration approval height keep the [HEIGHT - 10, HEIGHT] range
   // (heightSlack).
   //
+  // v2.3 (2026-12, recorded height slack): heightSlack is 720, was 10.
+  // A whitelist entry or a migration approval may record a height in
+  // [HEIGHT - 720, HEIGHT], the same 720 blocks every other signed
+  // transaction already has (signWindow). The recorded height is fixed
+  // before both signers sign, and two signers in two places could not
+  // build, co-sign and mine one inside 10 blocks. The delay D is 9,360
+  // blocks, was 8,640, so the shortest notice after the transaction is
+  // mined is 8,640 blocks (72 h; under v2.2 it was 8,630); the longest is
+  // 9,360 blocks (78 h).
+  //
   // NOT changed in this version: the signer keys are still the public
   // test keys whose secrets are in the test suites (F-013). They must be
   // replaced before genesis. They are the treasury's keys too (F-011).
@@ -65,16 +75,16 @@
   //   R4: Coll[(Coll[Byte], Long)] whitelist. Each entry is (blake2b256
   //       of an allowed destination's propositionBytes, height added).
   //       Genesis entries may carry any height; an entry with height 0
-  //       is usable from block 8,641.
+  //       is usable from block 9,361.
   //   R5: Long state flag: 0 normal, 1 frozen, 2 migration approved
   //   R6: Long migration approval height (0 = none)
   //   R7: Coll[Byte] migration target: blake2b256 of the target script's
   //       propositionBytes. Written only by migration approval.
   //
-  // Timing: delay D = 8,640 blocks (72 h at 30 s), window W = 20,160
-  // blocks (7 days). Recorded heights may be up to 10 blocks below the
-  // block that includes them, so a notice can be up to 10 blocks shorter
-  // than D.
+  // Timing: delay D = 9,360 blocks (78 h at 30 s), window W = 20,160
+  // blocks (7 days). Recorded heights may be up to 720 blocks below the
+  // block that includes them, so a notice after inclusion is between
+  // 8,640 blocks (72 h) and 9,360 blocks (78 h).
   //
   // Paths. O0 = OUTPUTS(0). "Kept" means: O0 at this script, holding the
   // NFT at tokens(0) with amount 1, value >= SELF.value. On paths 1 to 7
@@ -89,13 +99,13 @@
   //      10,000,000; at most one output of kind (b).
   //   2. Whitelist update: R5 != 1. O0 kept. New R4 = old R4 followed by
   //      one or more new entries, each with a 32-byte hash and a height
-  //      in [HEIGHT - 10, HEIGHT] and > 0, at most 64 entries in all.
+  //      in [HEIGHT - 720, HEIGHT] and > 0, at most 64 entries in all.
   //      Entries cannot be removed or changed.
   //   3. Consolidation (also how accumulation boxes are forwarded in):
   //      R5 != 1. O0 kept, all registers unchanged.
   //   4. Freeze: R5 != 1. O0 kept, R5 = 1.
   //   5. Unfreeze: R5 = 1. O0 kept, R5 = 0.
-  //   6. Migration approval: R5 = 0. O0 kept, R5 = 2, R6 in [HEIGHT - 10,
+  //   6. Migration approval: R5 = 0. O0 kept, R5 = 2, R6 in [HEIGHT - 720,
   //      HEIGHT] and > 0, R7 = 32-byte hash of the target script.
   //   7. Migration cancel: R5 = 2. O0 kept, R5 = 0, R6 = 0.
   //   8. Migration execute: R5 = 2, R6 > 0, HEIGHT in [R6 + D + 1,
@@ -129,9 +139,9 @@
 
   // ---- Constants ----
   val lpNftId: Coll[Byte] = fromBase16("LP_NFT_ID_PLACEHOLDER")
-  val timelockBlocks: Long = 8640L   // 72 h at 30 s blocks
+  val timelockBlocks: Long = 9360L   // 78 h at 30 s blocks (v2.3)
   val windowBlocks: Long   = 20160L  // 7 days at 30 s blocks
-  val heightSlack: Long    = 10L     // recorded height range (F-016)
+  val heightSlack: Long    = 720L    // recorded height range (F-016, v2.3)
   val signWindow: Int      = 720     // successor freshness, about 6 h (v2.2)
   val maxWhitelist: Int    = 64      // whitelist entry cap (v2.1)
   val fundFloor: Long      = 100000000000L // 100 YOLO (storage rent, v2.1)

@@ -1,5 +1,5 @@
 //! lp_fund_test.rs: ErgoTree evaluation tests for the LP fund contracts
-//! (fund v2.2, accumulation v2.3).
+//! (fund v2.3, accumulation v2.3).
 //!
 //! Trees: `trees/lp_fund.hex` and `trees/lp_accumulation.hex`, written by
 //! `05-integration-tests/compile/gen_trees.py` from the .es sources in this crate
@@ -55,8 +55,8 @@ type Blake2b256 = Blake2b<U32>;
 const GOVERNANCE_TREE_HEX: &str = include_str!("../trees/lp_fund.hex");
 const ACCUMULATION_TREE_HEX: &str = include_str!("../trees/lp_accumulation.hex");
 
-/// blake2b256 of the two trees above (re-pinned 2026-11-27: governance v2.2, accumulation v2.3; test NFT id).
-const GOVERNANCE_TREE_HASH: &str = "d5b9ff015760812797db3f2fcd02c837f5758645ecd3247f6d9d7a21d5add2f1";
+/// blake2b256 of the two trees above (re-pinned 2026-12-05: governance v2.3, accumulation v2.3; test NFT id).
+const GOVERNANCE_TREE_HASH: &str = "739f49eca7c688d033601e62eda1d628c19e8cee19f9a58e23ed8dd5b93d0c77";
 const ACCUMULATION_TREE_HASH: &str = "f71a26ce0691b2552ab9e1affa64fe9470e04d15ad60e3d68aaea86b2cf98d74";
 
 /// ErgoTreePredef.feeProposition(720): the standard miner fee script.
@@ -97,7 +97,8 @@ const SIGNER_SECRET_BYTES: [[u8; 32]; 3] = [
 ];
 
 const NANOCOIN: u64 = 1_000_000_000;
-const TIMELOCK_BLOCKS: i64 = 8_640; // 72 h at 30 s blocks (was 12_960 at 20 s)
+const TIMELOCK_BLOCKS: i64 = 9_360; // 78 h at 30 s blocks (v2.3, was 8_640; 12_960 at 20 s)
+const HEIGHT_SLACK: i64 = 720; // recorded height range, heightSlack (v2.3, was 10)
 const WINDOW_BLOCKS: i64 = 20_160; // 7 days at 30 s blocks (F-007)
 const BLOCK_TIME_SECONDS: i64 = 30;
 const TX_FEE: u64 = 1_000_000; // migration value slack
@@ -346,7 +347,7 @@ mod phase0_load {
     fn governance_ergotree_loads_and_has_valid_size() {
         let tree = load_governance_tree();
         let size = tree.sigma_serialize_bytes().unwrap().len();
-        println!("LP fund governance v2.2 ErgoTree size: {} bytes", size);
+        println!("LP fund governance v2.3 ErgoTree size: {} bytes", size);
         assert!(size > 100, "ErgoTree too small");
     }
 
@@ -549,14 +550,16 @@ mod phase2_spend {
         assert_signed(&tree, &build_context(s, o, H), "fee only");
     }
 
-    /// F-005: a genesis entry (added at 0) is usable only after block 8,640.
+    /// F-005: a genesis entry (added at 0) is usable only after block 9,360
+    /// (v2.3, was 8,640).
     #[test]
     fn f005_genesis_entry_waits_the_delay() {
         let first = TIMELOCK_BLOCKS as u32 + 1;
+        assert_eq!(first, 9_361);
         let (tree, ctx) = spend(sample_whitelist(), first, &whitelisted_tree(), vec![]);
-        assert_signed(&tree, &ctx, "block 8,641");
+        assert_signed(&tree, &ctx, "block 9,361");
         let (tree, ctx) = spend(sample_whitelist(), first - 1, &whitelisted_tree(), vec![]);
-        assert_false(&tree, &ctx, "block 8,640");
+        assert_false(&tree, &ctx, "block 9,360");
     }
 }
 
@@ -623,12 +626,15 @@ mod phase3_whitelist_update {
         assert_false(&tree, &ctx, "whitelist update when frozen should reject");
     }
 
-    /// F-005 / F-016: new entries carry a height in [HEIGHT - 10, HEIGHT], > 0.
+    /// F-005 / F-016: new entries carry a height in [HEIGHT - 720, HEIGHT], > 0.
+    /// Rewritten for v2.3: the h-10 / h-11 cases are now h-720 / h-721.
     #[test]
     fn f005_new_entry_height_is_forced() {
         let (tree, ctx) = update(sample_whitelist(), with_new(H as i64 - 10), H);
-        assert_signed(&tree, &ctx, "h-10");
-        for (what, a) in [("h-11", H as i64 - 11), ("h+1", H as i64 + 1), ("0", 0), ("old", 1)] {
+        assert_signed(&tree, &ctx, "h-10 (the v2.2 edge) is inside the range");
+        let (tree, ctx) = update(sample_whitelist(), with_new(H as i64 - 720), H);
+        assert_signed(&tree, &ctx, "h-720");
+        for (what, a) in [("h-721", H as i64 - 721), ("h+1", H as i64 + 1), ("0", 0), ("old", 1)] {
             let (tree, ctx) = update(sample_whitelist(), with_new(a), H);
             assert_false(&tree, &ctx, what);
         }
@@ -664,8 +670,8 @@ mod phase3_whitelist_update {
             build_context(s, outs, h)
         };
         assert_false(&tree, &pay(H), "same block");
-        assert_false(&tree, &pay(H + TIMELOCK_BLOCKS as u32), "at H + 8,640");
-        assert_signed(&tree, &pay(H + TIMELOCK_BLOCKS as u32 + 1), "at H + 8,641");
+        assert_false(&tree, &pay(H + TIMELOCK_BLOCKS as u32), "at H + 9,360");
+        assert_signed(&tree, &pay(H + TIMELOCK_BLOCKS as u32 + 1), "at H + 9,361");
         // The long-listed entry is still payable at once after the addition.
         let s = make_idle_governance_box(&tree, 500 * NANOCOIN, new.clone(), H);
         let outs = vec![make_governance_box(&tree, 400 * NANOCOIN, new.clone(), 0, 0, H), make_output_box(&whitelisted_tree(), 100 * NANOCOIN, H)];
@@ -924,15 +930,17 @@ mod phase6_migration {
         assert_signed(&tree, &ctx2, "migration execute step should accept");
     }
 
-    /// F-016: migration approval height in [HEIGHT - 10, HEIGHT], > 0.
+    /// F-016: migration approval height in [HEIGHT - 720, HEIGHT], > 0.
+    /// Rewritten for v2.3: the h-10 / h-11 cases are now h-720 / h-721.
     #[test]
     fn f016_migration_approval_height_range() {
         let tree = load_governance_tree();
         let wl = sample_whitelist();
         let s = make_idle_governance_box(&tree, 100 * NANOCOIN, wl.clone(), H - 1);
         let at = |a: i64, h: u32| build_context(s.clone(), vec![make_migration_box(&tree, 100 * NANOCOIN, &wl, &target_tree(), a, h)], h);
-        assert_signed(&tree, &at(H as i64 - 10, H), "h-10");
-        assert_false(&tree, &at(H as i64 - 11, H), "h-11");
+        assert_signed(&tree, &at(H as i64 - 10, H), "h-10 (the v2.2 edge)");
+        assert_signed(&tree, &at(H as i64 - 720, H), "h-720");
+        assert_false(&tree, &at(H as i64 - 721, H), "h-721");
         assert_false(&tree, &at(H as i64 + 1, H), "h+1");
         assert_false(&tree, &at(0, 5), "0 at a low HEIGHT");
         // Target hash must be 32 bytes.
@@ -1449,7 +1457,7 @@ mod phase9_v21 {
         let arrive = |r5: i64, r6: i64, r7: Vec<u8>| {
             make_box(&t, 100 * NANOCOIN, vec![make_nft_token()], lp_regs(&wl, r5, r6, r7), h)
         };
-        assert_false(&tree, &build_context(s.clone(), vec![arrive(2, h as i64 - 8_642, x.clone())], h), "arrives armed for a second migration");
+        assert_false(&tree, &build_context(s.clone(), vec![arrive(2, h as i64 - TIMELOCK_BLOCKS - 2, x.clone())], h), "arrives armed for a second migration");
         assert_false(&tree, &build_context(s.clone(), vec![arrive(2, 0, x.clone())], h), "arrives with flag 2");
         assert_false(&tree, &build_context(s.clone(), vec![arrive(0, 5, x.clone())], h), "arrives with a migration height");
         assert_false(&tree, &build_context(s.clone(), vec![arrive(1, 0, genesis_r7())], h), "arrives with flag 1");
@@ -1607,6 +1615,161 @@ mod phase10_v22 {
 }
 
 // ============================================================
+// v2.3 (2026-12): RECORDED HEIGHT SLACK 720, DELAY 9,360
+// ============================================================
+//
+// heightSlack is 720 (was 10) and timelockBlocks is 9,360 (was 8,640). The
+// heights below are written out as numbers, not derived from TIMELOCK_BLOCKS,
+// so a change to either constant in the contract fails here.
+
+#[cfg(test)]
+mod phase12_v23 {
+    use super::*;
+
+    fn pool2() -> ErgoTree { load_tree(POOL2_TREE_HEX) }
+
+    /// [fund, whitelist W] -> [fund, W ++ new entries], mined at `h`.
+    fn add(h: u32, entries: Vec<i64>) -> (ErgoTree, Context<'static>) {
+        let tree = load_governance_tree();
+        let old = sample_whitelist();
+        let mut new = old.clone();
+        for (k, a) in entries.into_iter().enumerate() {
+            new.push((vec![0xF0u8 + k as u8; 32], a));
+        }
+        let s = make_idle_governance_box(&tree, 200 * NANOCOIN, old, h - 1);
+        let o = make_governance_box(&tree, 200 * NANOCOIN, new, 0, 0, h);
+        let ctx = build_context(s, vec![o], h);
+        (tree, ctx)
+    }
+
+    /// [idle fund] -> [fund with a migration approved at `recorded`], mined at `h`.
+    fn mig_approval(h: u32, recorded: i64) -> (ErgoTree, Context<'static>) {
+        let tree = load_governance_tree();
+        let wl = sample_whitelist();
+        let s = make_idle_governance_box(&tree, 200 * NANOCOIN, wl.clone(), h - 1);
+        let o = make_migration_box(&tree, 200 * NANOCOIN, &wl, &target_tree(), recorded, h);
+        let ctx = build_context(s, vec![o], h);
+        (tree, ctx)
+    }
+
+    /// Spend at `h` of 10 YOLO to pool2, whose entry was added at `a`.
+    fn spend_to_entry(a: i64, h: u32) -> (ErgoTree, Context<'static>) {
+        let tree = load_governance_tree();
+        let mut wl = sample_whitelist();
+        wl.push((proposition_hash(&pool2()), a));
+        let s = make_idle_governance_box(&tree, 200 * NANOCOIN, wl.clone(), h - 1);
+        let outs = vec![
+            make_governance_box(&tree, 190 * NANOCOIN, wl, 0, 0, h),
+            make_output_box(&pool2(), 10 * NANOCOIN, h),
+        ];
+        let ctx = build_context(s, outs, h);
+        (tree, ctx)
+    }
+
+    /// Migration execute at `h` of a migration approved at `a`, to the register-free target.
+    fn mig_execute(a: i64, h: u32) -> (ErgoTree, Context<'static>) {
+        let tree = load_governance_tree();
+        let wl = sample_whitelist();
+        let s = make_migration_box(&tree, 200 * NANOCOIN, &wl, &target_tree(), a, h - 1);
+        let o = make_box(&target_tree(), 200 * NANOCOIN - TX_FEE, vec![make_nft_token()], HashMap::new(), h);
+        let ctx = build_context(s, vec![o, fee_box(TX_FEE, h)], h);
+        (tree, ctx)
+    }
+
+    #[test]
+    fn v23_whitelist_add_height_boundaries() {
+        let h = 50_000u32;
+        let (t, c) = add(h, vec![49_280]);
+        assert_signed(&t, &c, "entry at HEIGHT - 720");
+        let (t, c) = add(h, vec![49_279]);
+        assert_false(&t, &c, "entry at HEIGHT - 721");
+        let (t, c) = add(h, vec![50_000]);
+        assert_signed(&t, &c, "entry at HEIGHT");
+        let (t, c) = add(h, vec![50_001]);
+        assert_false(&t, &c, "entry at HEIGHT + 1");
+        let (t, c) = add(h, vec![0]);
+        assert_false(&t, &c, "entry at 0");
+        // Several entries in one transaction: every one must be in range.
+        let (t, c) = add(h, vec![49_280, 50_000]);
+        assert_signed(&t, &c, "two entries, both in range");
+        let (t, c) = add(h, vec![50_000, 49_279]);
+        assert_false(&t, &c, "second entry at HEIGHT - 721");
+        // Below block 721 the range reaches below 1: 0 is still refused, 1 accepted.
+        let (t, c) = add(500, vec![0]);
+        assert_false(&t, &c, "entry at 0, HEIGHT 500");
+        let (t, c) = add(500, vec![1]);
+        assert_signed(&t, &c, "entry at 1, HEIGHT 500");
+    }
+
+    #[test]
+    fn v23_migration_approval_height_boundaries() {
+        let h = 50_000u32;
+        let (t, c) = mig_approval(h, 49_280);
+        assert_signed(&t, &c, "recorded HEIGHT - 720");
+        let (t, c) = mig_approval(h, 49_279);
+        assert_false(&t, &c, "recorded HEIGHT - 721");
+        let (t, c) = mig_approval(h, 50_001);
+        assert_false(&t, &c, "recorded HEIGHT + 1");
+        let (t, c) = mig_approval(h, 0);
+        assert_false(&t, &c, "recorded 0");
+        let (t, c) = mig_approval(500, 0);
+        assert_false(&t, &c, "recorded 0 at HEIGHT 500");
+        let (t, c) = mig_approval(500, 1);
+        assert_signed(&t, &c, "recorded 1 at HEIGHT 500");
+    }
+
+    /// A spend to an entry added at a is refused at a + 9,360 and accepted at
+    /// a + 9,361. Whitelist entries have no upper window: still accepted later.
+    #[test]
+    fn v23_spend_maturity_boundaries() {
+        let a = 50_000i64;
+        for (h, ok, what) in [
+            (59_360u32, false, "a + 9,360"),
+            (59_361, true, "a + 9,361"),
+            (58_641, false, "a + 8,641, the v2.2 first height"),
+            (79_521, true, "a + 29,521: entries do not expire"),
+        ] {
+            let (t, c) = spend_to_entry(a, h);
+            if ok { assert_signed(&t, &c, what) } else { assert_false(&t, &c, what) }
+        }
+    }
+
+    /// Migration execute is refused at a + 9,360, accepted at a + 9,361 and at
+    /// the last height of the window a + 9,360 + 20,160, refused one block later.
+    #[test]
+    fn v23_migration_execute_window_boundaries() {
+        let a = 50_000i64;
+        for (h, ok, what) in [
+            (59_360u32, false, "a + 9,360"),
+            (59_361, true, "a + 9,361"),
+            (79_520, true, "a + 9,360 + 20,160, last height of the window"),
+            (79_521, false, "a + 9,360 + 20,161"),
+        ] {
+            let (t, c) = mig_execute(a, h);
+            if ok { assert_signed(&t, &c, what) } else { assert_false(&t, &c, what) }
+        }
+    }
+
+    /// The shortest notice after inclusion is 8,640 blocks (72 h; under v2.2 it was
+    /// 8,630): an entry mined at
+    /// i that records i - 720 can be paid from i + 8,641, not at i + 8,640.
+    #[test]
+    fn v23_notice_after_inclusion_is_8640_to_9360_blocks() {
+        let i = 50_000u32;
+        let (t, c) = add(i, vec![i as i64 - 720]);
+        assert_signed(&t, &c, "entry mined at i recording i - 720");
+        let (t, c) = spend_to_entry(i as i64 - 720, i + 8_640);
+        assert_false(&t, &c, "spend at i + 8,640");
+        let (t, c) = spend_to_entry(i as i64 - 720, i + 8_641);
+        assert_signed(&t, &c, "spend at i + 8,641");
+        let (t, c) = spend_to_entry(i as i64, i + 9_360);
+        assert_false(&t, &c, "recorded i: spend at i + 9,360");
+        let (t, c) = spend_to_entry(i as i64, i + 9_361);
+        assert_signed(&t, &c, "recorded i: spend at i + 9,361");
+    }
+}
+
+// ============================================================
 // 30 s RETUNE
 // ============================================================
 
@@ -1614,15 +1777,22 @@ mod phase10_v22 {
 mod retune_30s {
     use super::*;
 
+    /// Rewritten for v2.3 (was timelock_is_72_hours_at_30s_blocks): the delay is
+    /// 9,360 blocks (78 h) so that the shortest notice after inclusion, delay
+    /// minus heightSlack, is 8,640 blocks (72 h; under v2.2 it was 8,630).
     #[test]
-    fn timelock_is_72_hours_at_30s_blocks() {
-        assert_eq!(TIMELOCK_BLOCKS, 8_640);
-        assert_eq!(TIMELOCK_BLOCKS * BLOCK_TIME_SECONDS, 72 * 3600);
+    fn timelock_is_78_hours_shortest_notice_72_hours_at_30s_blocks() {
+        assert_eq!(TIMELOCK_BLOCKS, 9_360);
+        assert_eq!(HEIGHT_SLACK, 720);
+        assert_eq!(TIMELOCK_BLOCKS * BLOCK_TIME_SECONDS, 78 * 3600);
+        assert_eq!((TIMELOCK_BLOCKS - HEIGHT_SLACK) * BLOCK_TIME_SECONDS, 72 * 3600);
         assert_eq!(WINDOW_BLOCKS * BLOCK_TIME_SECONDS, 7 * 24 * 3600);
-        // The constant alone proves nothing: check the compiled tree carries Long 8640
-        // and Long 20160, not 12960.
-        assert!(GOVERNANCE_TREE_HEX.contains("05808701"), "tree lacks Long 8640");
+        // The constant alone proves nothing: check the compiled tree carries Long 9360,
+        // Long 720 and Long 20160, and neither Long 8640 nor Long 12960.
+        assert!(GOVERNANCE_TREE_HEX.contains("05a09201"), "tree lacks Long 9360");
+        assert!(GOVERNANCE_TREE_HEX.contains("05a00b"), "tree lacks Long 720");
         assert!(GOVERNANCE_TREE_HEX.contains("0580bb02"), "tree lacks Long 20160");
+        assert!(!GOVERNANCE_TREE_HEX.contains("05808701"), "tree contains Long 8640");
         assert!(!GOVERNANCE_TREE_HEX.contains("05c0ca01"), "tree contains Long 12960");
     }
 

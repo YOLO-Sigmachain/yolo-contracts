@@ -105,7 +105,7 @@ const LP_ACCUM_TREE_HEX: &str = include_str!("../../03-lp-fund-tests/trees/lp_ac
 const GENESIS_R4: &str = "2edb63d22a4d06e8ca2d5651709de39f54f7713fd533808bc504f6bac77952a8";
 const GENESIS_R5: &str = "f71a26ce0691b2552ab9e1affa64fe9470e04d15ad60e3d68aaea86b2cf98d74";
 
-// Governance scripts v2.2 (used in the forward tests 3b and 4b).
+// Governance scripts v2.3 (used in the forward tests 3b and 4b).
 const TREASURY_GOV_TREE_HEX: &str = include_str!("../../02-treasury-tests/trees/treasury_governance.hex");
 const LP_GOV_TREE_HEX: &str = include_str!("../../03-lp-fund-tests/trees/lp_fund.hex");
 

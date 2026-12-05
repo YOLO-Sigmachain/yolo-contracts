@@ -304,7 +304,7 @@ class DescribeAccepts(unittest.TestCase):
         T = tfund(treg())
         tx, boxes = kept(T, treg(COMM, 5000, bytes.fromhex(RCPT), 50 * N, 0), 5000)
         lines, info = self.ok(boxes, 5000, tx, "approve")
-        self.assertEqual(info["deadline"], 5010)
+        self.assertEqual(info["deadline"], 5720)    # v2.3: recorded height + 720 (was + 10)
         self.assertIn("9hRCPT", "\n".join(lines))
 
     def test_treasury_cancel(self):
@@ -343,7 +343,7 @@ class DescribeAccepts(unittest.TestCase):
         tx, boxes = kept(L, lreg([(HR, 1000), (HD, 5000)]), 5000)
         lines, info = self.ok(boxes, 5000, tx, "whitelist-add")
         self.assertFalse(info["dest_ok"])           # no --expect-dest given
-        self.assertEqual(info["deadline"], 5010)
+        self.assertEqual(info["deadline"], 5720)    # v2.3: recorded height + 720 (was + 10)
         lines, info = self.ok(boxes, 5000, tx, "whitelist-add", expect=["9hDEST2"])
         self.assertTrue(info["dest_ok"])
         self.assertIn(f"adds destination 9hDEST2 (hash {HD.hex()})", "\n".join(lines))
@@ -391,6 +391,301 @@ class DescribeAccepts(unittest.TestCase):
 
 
 # ---------------------------------------------------------------- describe: refusals
+
+class V23Timing(unittest.TestCase):
+    """Contracts v2.3: heightSlack 720 (was 10), timelockBlocks 9,360 (was 8,640)."""
+
+    def test_constants(self):
+        self.assertEqual(fs.TIMELOCK, 9360)
+        self.assertEqual(fs.HEIGHT_SLACK, 720)
+        self.assertEqual(fs.TIMELOCK - fs.HEIGHT_SLACK, 8640)   # shortest notice after inclusion, 72 h
+
+    def test_approve_deadline_is_recorded_plus_720(self):
+        # Recorded below the creation height: the recorded height sets the deadline.
+        T = tfund(treg())
+        tx, boxes = kept(T, treg(COMM, 4900, bytes.fromhex(RCPT), 50 * N, 0), 5000)
+        lines, info = describe(boxes, 5000, tx)
+        self.assertEqual(info["kind"], "approve")
+        self.assertEqual(info["deadline"], 5620)
+        self.assertIn("it can be paid from height 14261 to 34420", "\n".join(lines))
+        tx, boxes = kept(T, treg(COMM, 5000, bytes.fromhex(RCPT), 50 * N, 0), 5000)
+        lines, info = describe(boxes, 5000, tx)
+        self.assertEqual(info["deadline"], 5720)
+        self.assertIn("it can be paid from height 14361 to 34520", "\n".join(lines))
+
+    def test_approve_recorded_720_back_has_expired(self):
+        # Recorded tip - 719: the next block (tip + 1) is the last one that takes it.
+        T = tfund(treg())
+        tx, boxes = kept(T, treg(COMM, 4281, bytes.fromhex(RCPT), 50 * N, 0), 5000)
+        _, info = describe(boxes, 5000, tx)
+        self.assertEqual(info["deadline"], 5001)
+        # Recorded tip - 720: the contract would take it only at height tip, already mined.
+        tx, boxes = kept(T, treg(COMM, 4280, bytes.fromhex(RCPT), 50 * N, 0), 5000)
+        with self.assertRaisesRegex(fs.Fail, "expired"):
+            describe(boxes, 5000, tx)
+
+    def test_whitelist_add_deadline_and_usable_from(self):
+        L = lfund(lreg([(HR, 1000)]))
+        tx, boxes = kept(L, lreg([(HR, 1000), (HD, 4900)]), 5000)
+        lines, info = describe(boxes, 5000, tx)
+        self.assertEqual(info["kind"], "whitelist-add")
+        self.assertEqual(info["deadline"], 5620)
+        self.assertIn("usable from height 14261", "\n".join(lines))
+        tx, boxes = kept(L, lreg([(HR, 1000), (HD, 5000)]), 5000)
+        lines, info = describe(boxes, 5000, tx)
+        self.assertEqual(info["deadline"], 5720)
+        self.assertIn("usable from height 14361", "\n".join(lines))
+
+    def test_built_approve_records_tip_and_is_paid_from_tip_plus_9361(self):
+        T = tfund(treg())
+        chain = chain_for([T, FB], 5000)
+        p = fs.build(chain, build_args("treasury", "approve", to="9hRCPT", amount="50"))
+        self.assertEqual(fs.registers(p["tx"]["outputs"][0], "treasury")["approval_height"], 5000)
+        lines, info = fs.describe(chain, p, None)
+        self.assertEqual(info["deadline"], 5720)
+        self.assertIn("it can be paid from height 14361 to 34520", "\n".join(lines))
+
+    def test_status_payable_from_recorded_plus_9361(self):
+        T = tfund(treg(COMM, 5000, bytes.fromhex(RCPT), 50 * N, 0))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            fs.cmd_status(chain_for([T], 6000), argparse.Namespace(fund="treasury"))
+        self.assertIn("recorded at 5000; payable from 14361 to 34520", buf.getvalue())
+
+    # The co-signer sees the recorded height and how far below the chain it is (review F2).
+    def test_approve_summary_states_recorded_height(self):
+        T = tfund(treg())
+        chain = chain_for([T, FB], 5000)
+        p = fs.build(chain, build_args("treasury", "approve", to="9hRCPT", amount="50"))
+        lines, _ = fs.describe(chain, p, None)
+        self.assertIn("  records height 5000 (0 blocks below the chain at 5000)", lines)
+        chain.node.tip = 5001       # the co-signer reads it one block later
+        lines, _ = fs.describe(chain, p, None)
+        self.assertIn("  records height 5000 (1 blocks below the chain at 5001)", lines)
+
+    def test_approve_summary_states_backdated_height(self):
+        T = tfund(treg())
+        tx, boxes = kept(T, treg(COMM, 4300, bytes.fromhex(RCPT), 50 * N, 0), 5000)
+        lines, info = describe(boxes, 5000, tx)
+        self.assertEqual((info["kind"], info["deadline"]), ("approve", 5020))
+        self.assertIn("  records height 4300 (700 blocks below the chain at 5000)", lines)
+
+    def test_whitelist_add_summary_states_recorded_height(self):
+        L = lfund(lreg([(HR, 1000)]))
+        chain = chain_for([L, FB], 5000)
+        p = fs.build(chain, build_args("lp", "whitelist-add", dest=["9hDEST2"]))
+        lines, _ = fs.describe(chain, p, ["9hDEST2"])
+        self.assertIn("  records height 5000 (0 blocks below the chain at 5000)", lines)
+        # hand-set 700 blocks back, and two entries with different heights: one line each
+        tx, boxes = kept(L, lreg([(HR, 1000), (HD, 4300), (HE, 4990)]), 5000)
+        lines, info = describe(boxes, 5000, tx)
+        self.assertEqual((info["kind"], info["deadline"]), ("whitelist-add", 5020))
+        self.assertIn("  records height 4300 (700 blocks below the chain at 5000)", lines)
+        self.assertIn("  records height 4990 (10 blocks below the chain at 5000)", lines)
+
+    def test_show_prints_recorded_height(self):
+        T = tfund(treg())
+        tx, _ = kept(T, treg(COMM, 4300, bytes.fromhex(RCPT), 50 * N, 0), 5000)
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "p.proposal.json")
+            with open(path, "w") as f:
+                json.dump({"version": 1, "tx": tx}, f)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                fs.cmd_show(chain_for([T, FB], 5000), argparse.Namespace(proposal=path, expect_dest=[]))
+        self.assertIn("records height 4300 (700 blocks below the chain at 5000)", buf.getvalue())
+
+
+# ---------------------------------------------------------------- contract version check (review F1)
+
+def read_fixture(name):
+    with open(os.path.join(HERE, "testdata", name)) as f:
+        return f.read().strip()
+
+
+TT22 = read_fixture("treasury_governance_v2.2.hex")   # git show d66d9b3:02-treasury-tests/trees/treasury_governance.hex
+LT22 = read_fixture("lp_fund_v2.2.hex")               # git show d66d9b3:03-lp-fund-tests/trees/lp_fund.hex
+
+
+def with_long(tree, changes):
+    """tree with the Long constants at the given indices set to new values."""
+    consts = fs.tree_constants(tree)
+    for k in sorted(changes, reverse=True):     # from the end, so earlier places stay valid
+        t, _, (s, e) = consts[k]
+        assert t == 0x05, k
+        tree = tree[:s] + fs.enc_long(changes[k]) + tree[e:]
+    return tree
+
+
+def node_with_trees(treasury_tree=TT, lp_tree=LT, tip=5000):
+    node = MockNode([], tip)
+    node.genesis[1]["ergoTree"], node.genesis[2]["ergoTree"] = treasury_tree, lp_tree
+    return node
+
+
+class ContractVersion(unittest.TestCase):
+    def refused(self, msg, **trees):
+        with self.assertRaises(fs.Fail) as cm:
+            fs.Chain(node_with_trees(**trees))
+        self.assertEqual(str(cm.exception), msg)
+
+    def test_fixtures_are_the_v22_trees(self):
+        # The v2.3 trees with the two constants set back are byte for byte the v2.2 trees.
+        self.assertEqual(with_long(TT, {3: 8640, 19: 10}), TT22)
+        self.assertEqual(with_long(LT, {7: 8640, 8: 8640, 26: 8640, 30: 10, 37: 10}), LT22)
+
+    def test_v23_trees_pass(self):
+        chain = fs.Chain(node_with_trees())
+        self.assertEqual(chain.tree, {"treasury": TT, "lp": LT})
+        for fund, tree in (("treasury", TT), ("lp", LT)):
+            fs.check_fund_timing(fund, tree)
+
+    def test_v22_trees_refused(self):
+        self.refused("the treasury fund script is not contract v2.3 (timelock 9,360, recorded height slack 720): "
+                     "it carries timelock 8,640, recorded height slack 10; use the tool version that matches the chain",
+                     treasury_tree=TT22, lp_tree=LT22)
+        self.refused("the lp fund script is not contract v2.3 (timelock 9,360, recorded height slack 720): "
+                     "it carries timelock 8,640, recorded height slack 10; use the tool version that matches the chain",
+                     lp_tree=LT22)
+
+    def test_each_timing_constant_alone_refused(self):          # money-path review M3 (a)
+        # Every timing position, listed here by hand (not read from fs.TIMING_CONSTANTS, so that a
+        # position dropped from the tool fails this test), set back to its v2.2 value on its own.
+        cases = [("treasury", 3, 8640, "timelock 8,640, recorded height slack 720"),
+                 ("treasury", 19, 10, "timelock 9,360, recorded height slack 10"),
+                 ("lp", 7, 8640, "timelock 8,640 and 9,360, recorded height slack 720"),
+                 ("lp", 8, 8640, "timelock 9,360 and 8,640, recorded height slack 720"),
+                 ("lp", 26, 8640, "timelock 9,360 and 8,640, recorded height slack 720"),
+                 ("lp", 30, 10, "timelock 9,360, recorded height slack 10 and 720"),
+                 ("lp", 37, 10, "timelock 9,360, recorded height slack 720 and 10")]
+        for fund, k, old, carries in cases:
+            with self.subTest(fund=fund, index=k):
+                trees = {fund + "_tree": with_long(TT if fund == "treasury" else LT, {k: old})}
+                self.refused(f"the {fund} fund script is not contract v2.3 (timelock 9,360, recorded height slack "
+                             f"720): it carries {carries}; use the tool version that matches the chain", **trees)
+
+    def test_unreadable_tree_refused(self):
+        with self.assertRaisesRegex(fs.Fail, r"^the treasury fund script is not contract v2\.3 .*cannot read its constants"):
+            fs.Chain(node_with_trees(treasury_tree="00"))
+        # money-path review M3 (b): the v2.3 tree with its header byte cleared (no segregated constants)
+        self.refused("the treasury fund script is not contract v2.3 (timelock 9,360, recorded height slack 720): "
+                     "cannot read its constants (the script has no segregated constants); use the tool version "
+                     "that matches the chain", treasury_tree="00" + TT[2:])
+        with self.assertRaisesRegex(fs.Fail, r"^the lp fund script is not contract v2\.3 .*it carries timelock"):
+            fs.Chain(node_with_trees(lp_tree=TT))   # the treasury script in the lp place
+
+    def test_every_command_refuses_on_v22(self):
+        saved = fs.Node
+        self.addCleanup(setattr, fs, "Node", saved)
+        nodes = []
+
+        def fake_node(url, key_file):
+            nodes.append(node_with_trees(TT22, LT22))
+            return nodes[-1]
+        fs.Node = fake_node
+        for argv in (["status"], ["build", "treasury", "freeze"], ["build", "lp", "whitelist-add", "--dest", "9hDEST2"],
+                     ["show", "x.proposal.json"], ["commit", "x.proposal.json", "--yes"],
+                     ["cosign", "x.proposal.json", "--commit", "x.commit.json", "--yes"],
+                     ["finish", "x.proposal.json", "--partial", "x.partial.json", "--yes"],
+                     ["send", "x.signed.json"], ["hash", "9hDEST2"]):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(fs.main(argv), 1, argv)
+            self.assertIn("fund script is not contract v2.3", err.getvalue(), argv)
+            self.assertEqual(nodes[-1].calls, ["/utxo/genesis"], argv)   # nothing read or sent after that
+
+    # money-path review M3 (c): the mainnet case, a v2.3 tree compiled with other NFT ids and signer keys.
+    # Made here from the repo's own trees by putting other fixed-width values at the NFT position
+    # (treasury 0, LP 0) and the three key positions (treasury 11 to 13, LP 12 to 14).
+    OTHER_NFT = {"treasury": "12" * 32, "lp": "34" * 32}
+    OTHER_KEYS = ["02" + "51" * 32, "03" + "62" * 32, "02" + "73" * 32]
+
+    def other_ids_keys(self, fund):
+        tree = TT if fund == "treasury" else LT
+        nft_at, key_at = (0, (11, 12, 13)) if fund == "treasury" else (0, (12, 13, 14))
+        new = {nft_at: "0e20" + self.OTHER_NFT[fund]}
+        new.update({k: "08cd" + key for k, key in zip(key_at, self.OTHER_KEYS)})
+        consts = fs.tree_constants(tree)
+        for k in sorted(new, reverse=True):
+            t, _, (s, e) = consts[k]
+            self.assertEqual(t, 0x0E if k == nft_at else 0x08, (fund, k))
+            self.assertEqual(e - s, len(new[k]), (fund, k))          # fixed width: same length
+            tree = tree[:s] + new[k] + tree[e:]
+        return tree, new
+
+    def test_v23_with_other_ids_and_keys_passes(self):
+        built = {}
+        for fund in ("treasury", "lp"):
+            tree, new = self.other_ids_keys(fund)
+            built[fund] = tree
+            self.assertNotEqual(tree, TT if fund == "treasury" else LT)
+            # only the substituted constants differ; every other constant, timing included, is the same
+            old_c, new_c = fs.tree_constants(TT if fund == "treasury" else LT), fs.tree_constants(tree)
+            self.assertEqual(len(old_c), len(new_c))
+            changed = [k for k in range(len(old_c)) if old_c[k][:2] != new_c[k][:2]]
+            self.assertEqual(changed, sorted(new), fund)
+            fs.check_fund_timing(fund, tree)
+            self.assertEqual(fs.signer_keys(tree), self.OTHER_KEYS, fund)
+        chain = fs.Chain(node_with_trees(built["treasury"], built["lp"]))
+        self.assertEqual(chain.tree, built)
+
+
+# ---------------------------------------------------------------- the fund box must be at the genesis script (review M2)
+
+class FundBoxScript(unittest.TestCase):
+    MOVED = "the {} fund box is no longer at the genesis fund script (migrated?); this tool version cannot read it"
+
+    def test_status_refuses_fund_box_at_another_script(self):
+        for fund, box, other in (("treasury", tfund(treg(COMM, 5000, bytes.fromhex(RCPT), 50 * N, 0)), TT22),
+                                 ("lp", lfund(lreg([(HR, 1000)])), LT22)):
+            box = dict(box, ergoTree=other)       # the NFT box at another script, e.g. after a migration
+            with self.assertRaises(fs.Fail) as cm, contextlib.redirect_stdout(io.StringIO()):
+                fs.cmd_status(chain_for([box], 6000), argparse.Namespace(fund=fund))
+            self.assertEqual(str(cm.exception), self.MOVED.format(fund))
+
+    def test_build_refuses_fund_box_at_another_script(self):
+        T = dict(tfund(treg()), ergoTree=TT22)
+        with self.assertRaises(fs.Fail) as cm:
+            fs.build(chain_for([T, FB], 5000), build_args("treasury", "freeze"))
+        self.assertEqual(str(cm.exception), self.MOVED.format("treasury"))
+        L = dict(lfund(lreg([(HR, 1000)])), ergoTree=LT)    # sanity: at its own script it builds
+        fs.build(chain_for([L, FB], 5000), build_args("lp", "freeze"))
+        L = dict(L, ergoTree=TT)                              # the treasury script is another script for lp
+        with self.assertRaises(fs.Fail) as cm:
+            fs.build(chain_for([L, FB], 5000), build_args("lp", "whitelist-add", dest=["9hDEST2"]))
+        self.assertEqual(str(cm.exception), self.MOVED.format("lp"))
+
+    def test_normal_fund_box_stays_at_genesis_script(self):
+        # Every action this tool builds leaves the NFT box at the genesis script, so the new
+        # refusal never hits a fund box after a forward, approve, freeze, cancel and so on.
+        Tp = tfund(treg(COMM, 1000, bytes.fromhex(RCPT), 50 * N, 0))
+        L = lfund(lreg([(HR, 1000)]))
+        Lm = lfund(lreg([(HR, 1000)], flag=2, mh=5000, mt=MIG))
+        cases = [([tfund(treg()), FB, bx("A1", 3 * N, TACC)], 5000, build_args("treasury", "forward")),
+                 ([tfund(treg()), FB], 5000, build_args("treasury", "approve", to="9hRCPT", amount="50")),
+                 ([tfund(treg()), FB], 5000, build_args("treasury", "freeze")),
+                 ([tfund(treg(flag=1)), FB], 5000, build_args("treasury", "unfreeze")),
+                 ([Tp, FB], 5000, build_args("treasury", "cancel")),
+                 ([Tp], 1000 + D + 1, build_args("treasury", "execute")),
+                 ([L, FB, bx("B1", 3 * N, LACC)], 5000, build_args("lp", "forward")),
+                 ([L, FB], 5000, build_args("lp", "whitelist-add", dest=["9hDEST2"])),
+                 ([L], 1000 + D + 1, build_args("lp", "spend", to="9hRCPT", amount="100")),
+                 ([L, FB], 5000, build_args("lp", "freeze")),
+                 ([lfund(lreg([(HR, 1000)], flag=1)), FB], 5000, build_args("lp", "unfreeze")),
+                 ([Lm, FB], 5005, build_args("lp", "cancel"))]
+        for boxes, tip, a in cases:
+            with self.subTest(fund=a.fund, action=a.action):
+                p = fs.build(chain_for(boxes, tip), a)
+                o0 = p["tx"]["outputs"][0]
+                genesis_tree = TT if a.fund == "treasury" else LT
+                self.assertEqual(o0["ergoTree"], genesis_tree)
+                # the box this produces is read back by fund_box and status without refusal
+                after = dict(o0, boxId=bid("after-" + a.fund + a.action))
+                chain = chain_for([after], tip + 1)
+                self.assertEqual(chain.fund_box(a.fund)["boxId"], after["boxId"])
+                with contextlib.redirect_stdout(io.StringIO()):
+                    fs.cmd_status(chain, argparse.Namespace(fund=a.fund))
+
 
 class DescribeRefuses(unittest.TestCase):
     def refused(self, boxes, tip, tx, pattern, expect=None):

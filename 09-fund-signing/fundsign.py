@@ -18,9 +18,9 @@ MINER_FEE_TREE = ("1005040004000e36100204a00b08cd0279be667ef9dcbbac55a06295ce870
                   "ea02d192a39a8cc7a701730073011001020402d19683030193a38cc7b2a57300000193c2b2a57301007473027303830108"
                   "cdeeac93b1a57304")
 GENERATOR_PK = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
-TIMELOCK = 8640          # timelockBlocks in both contracts
+TIMELOCK = 9360          # timelockBlocks in both contracts (v2.3, was 8640)
 WINDOW = 20160           # windowBlocks
-HEIGHT_SLACK = 10        # heightSlack: a recorded height must be within 10 blocks of inclusion
+HEIGHT_SLACK = 720       # heightSlack: a recorded height must be within 720 blocks of inclusion (v2.3, was 10)
 SIGN_WINDOW = 720        # signWindow: O0 creation height must be within 720 blocks of inclusion
 FUND_FLOOR = 100 * NANO  # fundFloor
 FEE_CAP = 10_000_000     # feeCap / spendFeeCap in the contracts; this tool applies it to every transaction it builds or signs
@@ -31,6 +31,10 @@ DEFAULT_FEE = 2_000_000
 FUNDS = {"treasury": 1, "lp": 2}   # index of the fund box in /utxo/genesis
 ACC_REG = {"treasury": "R4", "lp": "R5"}  # emission box register holding the accumulation script hash
 REG_KEYS = {"treasury": ("R4", "R5", "R6", "R7", "R8"), "lp": ("R4", "R5", "R6", "R7")}  # exactly these on a fund box
+# Where the timing constants sit among the segregated constants of each fund script (contract v2.3),
+# the same indices the node's tree pins check: index -> the value this tool's timing assumes.
+TIMING_CONSTANTS = {"treasury": {3: TIMELOCK, 19: HEIGHT_SLACK},
+                    "lp": {7: TIMELOCK, 8: TIMELOCK, 26: TIMELOCK, 30: HEIGHT_SLACK, 37: HEIGHT_SLACK}}
 
 ID_RE = re.compile(r"[0-9a-f]{64}")
 HEX_RE = re.compile(r"(?:[0-9a-f]{2})+")
@@ -198,6 +202,78 @@ def signer_keys(tree_hex):
     return keys
 
 
+def tree_constants(tree_hex):
+    """The segregated constants of a script, in order, as (type byte, value, (start, end)), where
+    value is an int for Int and Long and the raw hex otherwise, and (start, end) is the constant's
+    place in tree_hex. Only the constant types the fund scripts use are read; any other type, or a
+    script without segregated constants, is refused."""
+    try:
+        b = bytes.fromhex(tree_hex)
+    except (TypeError, ValueError):
+        raise Fail("the script is not hex")
+    if not b or not b[0] & 0x10:
+        raise Fail("the script has no segregated constants")
+    i = 1
+    if b[0] & 0x08:                 # size field
+        _, i = read_vlq(b, i)
+    n, i = read_vlq(b, i)
+    out = []
+    for _ in range(n):
+        start = i
+        if i >= len(b):
+            raise Fail("truncated script constants")
+        t = b[i]
+        i += 1
+        if t in (0x01, 0x02):       # Boolean, Byte
+            value = b[i:i + 1].hex()
+            i += 1
+        elif t in (0x03, 0x04, 0x05):   # Short, Int, Long
+            z, i = read_vlq(b, i)
+            value = (z >> 1) ^ -(z & 1)
+        elif t == 0x0E:             # Coll[Byte]
+            ln, i = read_vlq(b, i)
+            value = b[i:i + ln].hex()
+            i += ln
+        elif t == 0x08 and i < len(b) and b[i] == 0xCD:   # SigmaProp: a public key
+            value = b[i:i + 34].hex()
+            i += 34
+        else:
+            raise Fail(f"constant {len(out)} has a type this tool does not read ({t:#04x})")
+        if i > len(b):
+            raise Fail("truncated script constants")
+        out.append((t, value, (2 * start, 2 * i)))
+    return out
+
+
+def check_fund_timing(fund, tree_hex):
+    """Refuse unless the fund script carries the timing constants this tool was written for.
+    This is a version check, not a security check: it tells contract v2.3 from another version by
+    the two timing constants only (timelock and recorded height slack). It does not prove the script
+    is the audited one. The node's own tree pins hold the fund scripts at genesis, and a node the
+    signer does not control can report any box it likes."""
+    want = TIMING_CONSTANTS[fund]
+    expects = f"timelock {TIMELOCK:,}, recorded height slack {HEIGHT_SLACK:,}"
+    try:
+        consts = tree_constants(tree_hex)
+    except Fail as e:
+        raise Fail(f"the {fund} fund script is not contract v2.3 ({expects}): cannot read its constants ({e}); "
+                   "use the tool version that matches the chain")
+    found = {k: (consts[k][1] if k < len(consts) and consts[k][0] == 0x05 else None) for k in want}
+    if all(found[k] == v for k, v in want.items()):
+        return
+
+    def seen(role):
+        vals = []
+        for k, v in want.items():
+            if v == role and found[k] not in vals:
+                vals.append(found[k])
+        return " and ".join("none" if x is None else f"{x:,}" for x in vals)
+
+    raise Fail(f"the {fund} fund script is not contract v2.3 ({expects}): it carries timelock "
+               f"{seen(TIMELOCK)}, recorded height slack {seen(HEIGHT_SLACK)}; "
+               "use the tool version that matches the chain")
+
+
 # ---------------------------------------------------------------- node
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -303,6 +379,8 @@ class Chain:
         self.genesis = {name: g[i] for name, i in FUNDS.items()}
         self.nft = {name: check_id(b["assets"][0]["tokenId"], "token id") for name, b in self.genesis.items()}
         self.tree = {name: b["ergoTree"] for name, b in self.genesis.items()}
+        for name in FUNDS:   # every command refuses on a chain whose genesis fund scripts are another version
+            check_fund_timing(name, self.tree[name])
         self.acc_hash = {name: dec_bytes(self.emission["additionalRegisters"][ACC_REG[name]])
                          for name in FUNDS}
 
@@ -327,6 +405,9 @@ class Chain:
             raise Fail(f"cannot find the unspent {name} fund box (does this node run with extraIndex = true?)")
         if self.fund_of_box(box) != name:
             raise Fail("the box found does not hold the fund NFT at tokens(0)")
+        if box["ergoTree"] != self.tree[name]:
+            raise Fail(f"the {name} fund box is no longer at the genesis fund script (migrated?); "
+                       "this tool version cannot read it")
         return box
 
     def is_accumulation(self, box, name):
@@ -737,6 +818,8 @@ def describe(chain, proposal, expect=None):
     if kind == "approve":
         lines.append(f"  records a payment of {coins(new['amount'])} to {node.address_of(new['recipient'].hex())}")
         lines.append(f"  it can be paid from height {new['approval_height'] + TIMELOCK + 1} to {new['approval_height'] + TIMELOCK + WINDOW}")
+        a0 = new["approval_height"]
+        lines.append(f"  records height {a0} ({tip - a0} blocks below the chain at {tip})")
     if kind == "cancel":
         if old["flag"] == 2:
             lines.append(f"  cancels a MIGRATION approval (target script hash {old['commitment'].hex()})")
@@ -755,6 +838,7 @@ def describe(chain, proposal, expect=None):
             who = expected.get(hsh)
             label = f"{who} (hash {hsh.hex()})" if who else f"hash {hsh.hex()}" + (" NOT among --expect-dest" if expect else "")
             lines.append(f"  adds destination {label} usable from height {hh + TIMELOCK + 1}")
+            lines.append(f"  records height {hh} ({tip - hh} blocks below the chain at {tip})")
         dest_ok = bool(expected) and all(h in expected for h in added) and all(h in added for h in expected)
         if expect:
             missing = [x for h, x in expected.items() if h not in added]

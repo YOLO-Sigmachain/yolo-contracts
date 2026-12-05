@@ -1,6 +1,6 @@
 {
   // ================================================================
-  // TREASURY GOVERNANCE CONTRACT v2.2
+  // TREASURY GOVERNANCE CONTRACT v2.3
   // ================================================================
   // Governs the 4% treasury share of emission. Every path needs 2 of
   // the 3 signers below.
@@ -30,6 +30,16 @@
   // transaction stays valid for 720 blocks (about 6 hours) after the
   // creation height it was built with. Approval heights keep the
   // [HEIGHT - 10, HEIGHT] range (heightSlack).
+  //
+  // v2.3 (2026-12, approval height slack): heightSlack is 720, was 10.
+  // An approval or migration approval may record a height in
+  // [HEIGHT - 720, HEIGHT], the same 720 blocks every other signed
+  // transaction already has (signWindow). The recorded height is fixed
+  // before both signers sign, and two signers in two places could not
+  // build, co-sign and mine an approval inside 10 blocks. The delay D is
+  // 9,360 blocks, was 8,640, so the shortest notice after an approval is
+  // mined is 8,640 blocks (72 h; under v2.2 it was 8,630); the longest is
+  // 9,360 blocks (78 h).
   //
   // NOT changed in this version: the signer keys are still the public
   // test keys whose secrets are in the test suites (F-013). They must be
@@ -68,12 +78,12 @@
   //       approved)
   //   R8: Long state flag: 0 normal, 1 frozen, 2 migration approved
   //
-  // Timing: delay D = 8,640 blocks (72 h at 30 s), window W = 20,160
+  // Timing: delay D = 9,360 blocks (78 h at 30 s), window W = 20,160
   // blocks (7 days). An approval recorded at height a can be executed at
   // heights a + D + 1 through a + D + W. After that it can only be
-  // cancelled. The recorded height may be up to 10 blocks below the
-  // block that includes the approval, so the notice can be up to 10
-  // blocks shorter than D.
+  // cancelled. The recorded height may be up to 720 blocks below the
+  // block that includes the approval, so the notice after inclusion is
+  // between 8,640 blocks (72 h) and 9,360 blocks (78 h).
   //
   // Paths. O0 = OUTPUTS(0). "Kept" means: O0 at this script, holding the
   // NFT at tokens(0) with amount 1, value >= SELF.value. On paths 1 to 7
@@ -81,7 +91,7 @@
   // height >= HEIGHT - 720. Registers not named are copied from SELF
   // unchanged. Other tokens on O0 and outputs other than those named are
   // not checked.
-  //   1. Approval: R8 = 0, R5 = 0. O0 kept, R8 = 0, R5 in [HEIGHT - 10,
+  //   1. Approval: R8 = 0, R5 = 0. O0 kept, R8 = 0, R5 in [HEIGHT - 720,
   //      HEIGHT] and > 0, R6 and R7 = the new recipient and amount (any
   //      values), R4 = blake2b256(R6 ++ longToByteArray(R7)) of O0's own R6
   //      and R7.
@@ -102,7 +112,7 @@
   //      A migration approval is not: after unfreeze the state is 0 with
   //      R5 > 0, so it cannot be executed, only cancelled and re-approved.
   //   7. Migration approval: R8 = 0, R5 = 0. O0 kept, R8 = 2, R5 in
-  //      [HEIGHT - 10, HEIGHT] and > 0, R4 = 32-byte hash of the target
+  //      [HEIGHT - 720, HEIGHT] and > 0, R4 = 32-byte hash of the target
   //      script, R6 = empty, R7 = 0.
   //   8. Migration execute: R8 = 2, R5 > 0, inside the window. O0 holds
   //      the NFT at tokens(0), blake2b256(O0.propositionBytes) = SELF.R4,
@@ -130,9 +140,9 @@
 
   // ---- Constants ----
   val treasuryNftId: Coll[Byte] = fromBase16("TREASURY_NFT_ID_PLACEHOLDER")
-  val timelockBlocks: Long = 8640L   // 72 h at 30 s blocks
+  val timelockBlocks: Long = 9360L   // 78 h at 30 s blocks (v2.3)
   val windowBlocks: Long   = 20160L  // 7 days at 30 s blocks
-  val heightSlack: Long    = 10L     // approval height range (F-016)
+  val heightSlack: Long    = 720L    // approval height range (F-016, v2.3)
   val signWindow: Int      = 720     // successor freshness, about 6 h (v2.2)
   val feeCap: Long         = 10000000L // execution fee output cap
   val migrationFeeCap: Long = 1000000L // migration value slack

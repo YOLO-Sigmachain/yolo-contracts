@@ -22,7 +22,7 @@ This repository holds the five contracts that exist from the first block, their 
 | Premine | None. No founders allocation |
 | Storage rent | Boxes unmoved for 1,051,200 blocks (one year) can be charged. Fee factor 300,000 nano per byte per year at launch |
 | Rent collection | A rent claim is valid in a block only if that block's miner attests it, from the first block. Nodes do not relay rent claims; a mining node builds its own |
-| Treasury and liquidity fund custody | 2-of-3 multisig contracts. Every payment waits 72 hours on chain before it can execute |
+| Treasury and liquidity fund custody | 2-of-3 multisig contracts. Every treasury payment, and every new liquidity fund destination, waits at least 72 hours (up to 78) on chain before money can move to it |
 
 ## The launch contracts
 
@@ -30,7 +30,7 @@ This repository holds the five contracts that exist from the first block, their 
 |---|---|---|
 | Emission | `01-emission-tests/emission.es` | The box that pays each block's reward and enforces the split |
 | Treasury accumulation | `02-treasury-tests/treasury_accumulation.es` | Each block's 4%, until it is forwarded to the treasury |
-| Treasury | `02-treasury-tests/treasury_governance.es` | The treasury: 2 of 3 signers, 72 hour wait on every payment |
+| Treasury | `02-treasury-tests/treasury_governance.es` | The treasury: 2 of 3 signers, a wait of 72 to 78 hours on every payment |
 | Liquidity accumulation | `03-lp-fund-tests/lp_accumulation.es` | Each block's 3%, until it is forwarded to the liquidity fund |
 | Liquidity fund | `03-lp-fund-tests/lp_fund.es` | The liquidity fund: 2 of 3 signers, payments only to destinations listed at least 72 hours earlier |
 
