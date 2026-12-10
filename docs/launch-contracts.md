@@ -99,17 +99,17 @@ flowchart LR
 
 ### Merge accumulation boxes (keeper)
 
-Anyone may merge accumulation boxes of one fund into a single box at the same script; the accumulation boxes need no signature. Every box merged must hold no tokens and be more than 20,160 blocks old (about 7 days), and the merged box must have no tokens and no registers. From v2.3 of the accumulation contracts a merge may pay its own fee: the merged box may hold less than the total by up to 0.0005 YOLO for each box of at least 0.025 YOLO merged beyond the first, and outputs at the miner fee script must hold at least what it is short by. A merge of one box must keep the whole value, as before. Two boxes yield 0.0005 YOLO, half the node's default minimum fee of 0.001, so a merge of three or more pays for itself and a keeper needs no input of their own. Over the life of the stream the fee is at most 0.0005 YOLO per share box. No tool builds this transaction yet; the diagram follows the layout given in the contract header. The test `coinbase_to_fund_end_to_end` in `05-integration-tests` checks the merge itself (two boxes into one, refused inside the cooldown, accepted after it).
+Anyone may merge accumulation boxes of one fund into a single box at the same script; the accumulation boxes need no signature. Every box merged must hold no tokens and be more than 20,160 blocks old (about 7 days), and the merged box must have no tokens and no registers. From v2.3 of the accumulation contracts a merge may pay its own fee: the merged box may hold less than the total by up to 0.0005 YOLO for each box of at least 0.025 YOLO merged beyond the first, and outputs at the miner fee script must hold at least what it is short by. A merge of one box must keep the whole value, as before. Two boxes yield 0.0005 YOLO, half the node's default minimum fee of 0.001, so a merge of three or more pays for itself and a keeper needs no input of their own. Over the life of the stream the fee is at most 0.0005 YOLO per share box. The tool `10-keeper/keeper.py` builds this transaction. By default it spends accumulation boxes only and sends the merge unsigned; with `--own-box` it adds a plain key box of the keeper's node wallet, signed through that wallet. The test `coinbase_to_fund_end_to_end` in `05-integration-tests` checks the merge itself (two boxes into one, refused inside the cooldown, accepted after it).
 
 ```mermaid
-%% keeper merge · treasury_accumulation.es and lp_accumulation.es PATH 1 · taken from the contract, no builder
+%% keeper merge · treasury_accumulation.es and lp_accumulation.es PATH 1 · builder: 10-keeper/keeper.py build_merge
 flowchart LR
   subgraph IN["INPUTS · spent"]
     A1["accumulation box 1<br/>older than 20,160 blocks<br/>no tokens"]
     AN["accumulation box n<br/>same script, same rules"]
-    K["keeper fee input<br/>optional from v2.3"]
+    K["keeper box, plain key<br/>optional from v2.3<br/>signed by the keeper"]
   end
-  TX{{"merge, unsigned"}}
+  TX{{"merge<br/>unsigned without a keeper box"}}
   subgraph OUT["OUTPUTS · created"]
     O["O0 merged box<br/>same accumulation script<br/>value at least the total<br/>less the merge fee<br/>no tokens, no registers"]
     C["keeper change"]
@@ -126,7 +126,8 @@ flowchart LR
 | What the contract checks (run once per accumulation box) | |
 |---|---|
 | This box | no tokens, created more than 20,160 blocks before this height |
-| O0 | at this script, value at least the total of all inputs at this script, no tokens, no R4, created within the last 10 blocks |
+| O0 | at this script, value at least the total of all inputs at this script less the merge fee, no tokens, no R4, created within the last 10 blocks |
+| Miner fee outputs | together at least what O0 is short of that total |
 
 ### Forward into a fund
 
@@ -391,14 +392,16 @@ All block counts at 30 second blocks.
 - **Who pays the fee.** The proposer pays from a plain key box for forward, freeze, unfreeze, approve, cancel and whitelist-add. The fund pays for treasury execute and LP spend. `cosign` refuses if the second signer's wallet could sign the fee box.
 - **How long a round may take.** Every action, approve and whitelist-add included, must reach a block within 720 blocks (about 6 hours) of being built; execute also stops at the end of its window. Whoever holds a fully signed approve or whitelist-add can broadcast it until that deadline. To withdraw it sooner, two signers move the fund box first (a forward, or any other action), which makes the signed transaction invalid; a treasury approval that has landed can still be cancelled, a whitelist entry that has landed can never be removed.
 - **Forwards grow in cost faster than in size.** Each accumulation box's script reads every input of the transaction, so the cost of a forward grows roughly with the square of the number of boxes. On a test chain on 24 November 2026, at the launch settings (relay cost limit 1,000,000, block cost limit 1,500,000), a forward of 189 boxes confirmed for each fund, and one of 190 boxes was refused at cost 1,004,788. The relay limit is `maxTransactionCost` in `yolo-testnet.conf`. The tool forwards up to 50 by default (`--max-boxes`).
+- **Merges grow in cost the same way.** On a private test chain on 4 December 2026, at the same relay limit, an unsigned merge of 190 boxes confirmed at cost 943,290 and 7,099 bytes, and one of 197 was refused: its cost of 997,958 plus the 2,100 the node adds for the fee output is over 1,000,000. On the public testnet on 10 December 2026 unsigned merges of 3 to 150 boxes each cost what the same merge had cost on the private chain; 150 boxes cost 659,100. The keeper tool merges up to 50 boxes by default and refuses to build more than 190 (`--max-boxes`).
 - **The box count grows by 2,880 a day per fund.** Each block adds one box to each accumulation script. A keeper merge turns old boxes into one, and a merged box can be forwarded at once, because forwarding has no cooldown.
 - **Dust is skipped.** `forward` skips boxes below 0.01 YOLO by default (`--min-box`), which is below every block share: the LP share at the 4.6875 YOLO floor is 0.140625 YOLO, and the final LP share, on a last box of 1.5625 YOLO, is 0.046875 YOLO.
 - **A freeze stops forwards too.** While a fund is frozen, shares pile up at its accumulation script.
 - **Do not send coins to a fund address.** A box at a fund script without the fund NFT can never be spent by the signers; only storage rent can reach it, after 1,051,200 blocks. Deposits go to the accumulation address.
 - **What cannot be undone.** An executed payment, an LP spend, and a whitelist entry. Whitelist entries can never be removed, so 64 additions is the limit while the LP fund stays at this contract. A matured entry can receive a spend at any later time, unless the fund is frozen, with two signatures.
 - **What can be undone.** A recorded treasury payment, and a migration approval on either fund, by `cancel`. An expired payment must be cancelled before a new one can be approved.
-- **Keepers.** A merge needs no fund keys, only boxes older than 20,160 blocks. From v2.3 a merge of three or more boxes pays its own fee out of the merged value; a merge of two needs 0.0005 YOLO of the keeper's own at the node's default minimum fee. No tool builds it yet, and a keeper has to run from launch: a share box left unspent for 1,051,200 blocks (one year) owes storage rent to miners, and from the later reward years one share is smaller than that rent.
-- **A merge can void a signed forward.** A forward names the accumulation boxes it spends. If one of them is older than 20,160 blocks, anyone may merge it first, and from v2.3 the block's miner is paid to. Build a forward only from boxes that will still be inside the 20,160-block cooldown when it lands, or from a freshly merged box.
+- **Keepers.** A merge needs no fund keys, only boxes older than 20,160 blocks. From v2.3 a merge of three or more boxes pays its own fee out of the merged value; a merge of two needs 0.0005 YOLO of the keeper's own at the node's default minimum fee. The tool is `10-keeper/keeper.py`; it pays the node's minimum fee of 0.001 YOLO by default (`--fee`), which goes to the block's miner. The project's operator runs it from launch and anyone else may run it too. A keeper has to run from launch: a share box left unspent for 1,051,200 blocks (one year) owes storage rent to miners, and from the later reward years one share is smaller than that rent.
+- **A merge can void a signed forward.** A forward names the accumulation boxes it spends. If one of them is older than 20,160 blocks, anyone may merge it first, and from v2.3 the block's miner is paid to. Build a forward only from boxes that will still be inside the 20,160-block cooldown when it lands, or from a freshly merged box. The keeper tool leaves alone the first 50 boxes that `fundsign.py forward` would take (`--reserve`); a merge built by other means need not.
+- **A merge has ten blocks.** The merged box must be created within 10 blocks of the block that includes it, so a merge not mined within 10 blocks of being built can no longer be mined. A node that drops it while building a block then refuses its boxes (see "Refused boxes" in the developer guide), and only a merge that also spends a plain key-signed box can take them. The keeper tool records each merge it sends (`--state-file`), stops when one was not mined, and builds it again when run with `--own-box`. On the public testnet on 10 December 2026 a merge left past its window was dropped, the node declined an unsigned merge of the same boxes, and a merge with a signed box beside them confirmed.
 
 ## Contracts
 

@@ -47,6 +47,7 @@ Three things to know before reading them:
 - Each contract has its own test suite, and `05-integration-tests` runs them together.
 - On private test chains the node paid the 93 / 4 / 3 split on every block, and the 2,880 block miner lock held.
 - Forwards from the accumulation boxes into both funds were made at 30 second block times, up to 189 boxes in one transaction.
+- Merges of accumulation boxes were made with the tool in `10-keeper`: on a private test chain up to 190 boxes in one transaction, and on the public testnet on 10 December 2026 twenty merges of 1 to 150 boxes, unsigned and signed. Each merge on the testnet cost what the same merge had cost on the private chain.
 - A GPU mined 3,370 blocks through a stock Ergo stratum bridge at the launch settings: a 64-block difficulty period, a 2 minute limit on how far a block's timestamp may be ahead of a node's clock, a block cost limit of 1,500,000 and a relay limit of 1,000,000. Block time averaged 31 seconds and no block was rejected.
 
 ## What does not exist yet
@@ -54,7 +55,6 @@ Three things to know before reading them:
 - A public testnet, published node builds, seed nodes and a hosted explorer.
 - A starting difficulty. It is set just before the public testnet.
 - Final signer keys for the treasury and the liquidity fund.
-- An operator for the keeper that forwards treasury and liquidity boxes, and a tool that builds the keeper's merge.
 - Published wallet builds.
 
 ## Repository layout
@@ -66,6 +66,7 @@ Three things to know before reading them:
 | `03-lp-fund-tests` | Liquidity accumulation and liquidity fund contracts, with tests |
 | `05-integration-tests` | Tests across all five contracts, and the script that compiles them |
 | `09-fund-signing` | The signing tool for the two funds, with its own instructions |
+| `10-keeper` | The keeper: the tool that merges old accumulation boxes, with its tests. `python3 -I keeper.py --help` prints its instructions |
 | `docs` | The guides listed below |
 
 ## Running the tests
@@ -75,6 +76,7 @@ Three things to know before reading them:
 | Emission model tests | `01-emission-tests` | `python3 test_emission_exhaustive.py` |
 | Contract tests | `01-emission-tests`, `02-treasury-tests`, `03-lp-fund-tests`, `05-integration-tests` | `cargo test --release` |
 | Signing tool tests | `09-fund-signing` | `python3 -I test_fundsign.py` |
+| Keeper tests | `10-keeper` | `python3 -I test_keeper.py` |
 | Check the compiled contracts match the source | `05-integration-tests/compile` | `python3 gen_trees.py --check` (needs scala-cli and a JVM) |
 
 ## Documents
