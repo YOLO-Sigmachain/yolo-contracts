@@ -4,9 +4,9 @@ YOLO SigmaChain is a planned proof-of-work blockchain forked from the Ergo node 
 
 This repository holds the five contracts that exist from the first block, their tests, and the tool the fund signers use.
 
-**Status, 24 November 2026: no public network exists.** The contracts and the node run on private test chains only. Nothing here is deployed.
+**Status, 10 December 2026: a public testnet is running. There is no mainnet.** The contracts and the node also run on private test chains. See [The public testnet](#the-public-testnet).
 
-[Parameters](#parameters) · [Launch contracts](#the-launch-contracts) · [Documents](#documents) · [Related repositories](#related-repositories)
+[Parameters](#parameters) · [Public testnet](#the-public-testnet) · [Launch contracts](#the-launch-contracts) · [Documents](#documents) · [Related repositories](#related-repositories)
 
 ## Parameters
 
@@ -50,12 +50,19 @@ Three things to know before reading them:
 - Merges of accumulation boxes were made with the tool in `10-keeper`: on a private test chain up to 190 boxes in one transaction, and on the public testnet on 10 December 2026 twenty merges of 1 to 150 boxes, unsigned and signed. Each merge on the testnet cost what the same merge had cost on the private chain.
 - A GPU mined 3,370 blocks through a stock Ergo stratum bridge at the launch settings: a 64-block difficulty period, a 2 minute limit on how far a block's timestamp may be ahead of a node's clock, a block cost limit of 1,500,000 and a relay limit of 1,000,000. Block time averaged 31 seconds and no block was rejected.
 
+## The public testnet
+
+A public test network has been running since December 2026. Its coins have no value and it may be reset.
+
+- Node API, read only: `https://testnet-node.yolochain.org/info` (answers `"network": "testnet"`).
+- Explorer: `https://testnet-explorer.yolochain.org`.
+
 ## What does not exist yet
 
-- A public testnet, published node builds, seed nodes and a hosted explorer.
-- A starting difficulty. It is set just before the public testnet.
+- A published list of seed nodes, and node builds for the public testnet. The one release of `yolo-node` is a test build for a private devnet on your own machine; it does not join the public testnet.
+- A mainnet starting difficulty. The testnet has its own, which is set.
 - Final signer keys for the treasury and the liquidity fund.
-- Published wallet builds.
+- Published wallet builds. The wallet repositories hold source only; they have no releases.
 
 ## Repository layout
 

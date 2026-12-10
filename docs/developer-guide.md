@@ -1,6 +1,6 @@
 # Building on YOLO: what differs from Ergo
 
-**Status: 22 Nov 2026.** YOLO has run only on private test chains. There is no public testnet yet, so this guide lists no endpoints, seed nodes or downloads.
+**Status: 22 Nov 2026.** Written when YOLO had run only on private test chains. A public testnet has run since December 2026 (see the README for its node API and explorer); this guide has not been revised for it and lists no seed nodes or downloads.
 
 ## The short version
 
@@ -118,7 +118,7 @@ Same routes as Ergo v6.0.8. Some return different or extra fields:
 
 ## Getting a test node
 
-There is no public testnet, download, seed list or faucet yet. The YOLO testnet settings file in the node lists no seed nodes and leaves the genesis unset, so a node started on it alone refuses to start. No YOLO mainnet settings file exists yet. Until the public testnet exists, the only way to test is a private devnet built from the fork source.
+There is no download, seed list or faucet yet. A public testnet has run since December 2026 (see the README). The YOLO testnet settings file in the node lists no seed nodes and leaves the genesis unset, so a node started on it alone refuses to start. No YOLO mainnet settings file exists yet. Until node builds and a seed list for the public testnet are published, the only way to run a node of your own is a private devnet built from the fork source.
 
 In the devnet settings file, the two fund contracts hold public test signer keys, and the file sets `ergo.chain.yolo.emission.allowTestSignerKeys = true`. Without that setting the node refuses to start on those keys. It is false by default and must stay false on any public network. This check is in the node and unit tested, but not yet run on a live chain.
 

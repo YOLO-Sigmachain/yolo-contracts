@@ -1,6 +1,6 @@
 # Solo mining YOLO: node, stratum bridge, GPU miner
 
-**Status: 22 Nov 2026.** Written from runs on private test chains, including a GPU run. There is no public network, binary or seed list yet.
+**Status: 22 Nov 2026.** Written from runs on private test chains, including a GPU run. A public testnet has run since December 2026 (see the README); there is no published binary or seed list for it yet.
 
 ## What you run
 
