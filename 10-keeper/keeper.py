@@ -68,14 +68,19 @@ runs the tool and not a symbolic link, with the lines
   KEEPER_MNEMONIC=<the wallet phrase: 12, 15, 18, 21 or 24 BIP39 English words>
   KEEPER_EXPECTED_ADDRESS=<the address the phrase must give>   (optional; recommended)
   KEEPER_MNEMONIC_PASSWORD=<the BIP39 passphrase>               (optional; default none)
-A value may be in single or double quotes; blank lines and lines starting with # are skipped;
-other keys are ignored. The phrase must be lowercase words one space apart, each in the BIP39
-English word list, with a valid BIP39 checksum. The key is the one Ergo wallets give the
-phrase's first address: the BIP39 seed, then BIP32 on secp256k1 along m/44'/429'/0'/0/0
-(EIP-3), the corrected derivation of today's wallets (Ergo issue 1627). With
-KEEPER_EXPECTED_ADDRESS the derived key must be that address's key (its checksum is checked; its
-network prefix is not compared), or nothing is built; without it the tool prints the derived
-address and says that it was not checked against one. Before anything is sent, the proof made
+A value may be in single or double quotes; quote a passphrase that has leading or trailing spaces
+or a #. An `export ` prefix before a key is accepted. Blank lines and lines starting with # are
+skipped; comments go on their own lines (an unquoted value holding " #" is refused). Any other
+KEEPER_ key is refused; other keys are ignored. The phrase must be lowercase words one space
+apart, each in the BIP39 English word list, with a valid BIP39 checksum. The key is the one Ergo
+wallets give the phrase's first address: the BIP39 seed, then BIP32 on secp256k1 along
+m/44'/429'/0'/0/0 (EIP-3), the corrected derivation of today's wallets (Ergo issue 1627). With
+KEEPER_EXPECTED_ADDRESS the derived key must be that address's key (its checksum is checked), or
+nothing is built; then the node's own writing of the derived key's address must be the same
+string as KEEPER_EXPECTED_ADDRESS, so an address written for another network is refused too
+(when the node gives no address, the network prefix is not compared, and the run says so).
+Without it the tool prints the derived address and public key and says that the address was not
+checked against one. Before anything is sent, the proof made
 for the keeper box must pass this tool's own check, the signed transaction's id must be the
 built one's, and the node's check must accept it and give that id.
 The phrase, the seed and the key are never printed, logged or written anywhere; the file is
@@ -797,13 +802,15 @@ def pool_spent_at(node, tree):
     return spent
 
 
-def pick_keeper_box(node, need, wanted=None, acc_tree=None, bad=(), own_tree=None):
+def pick_keeper_box(node, need, wanted=None, acc_tree=None, bad=(), own_tree=None, notes=None):
     """A box of the keeper that pays `need` and gets the rest back: at a plain public key
     address (P2PK), no tokens, no registers, not spent in the pool, holding at least
     need + MIN_BOX, and not in `bad` (keeper boxes of merges that were not mined). Without
     `own_tree` it is a box of the node wallet; with `own_tree` (the phrase file's P2PK script)
-    it is an unspent box at that script, read from the node's index, and never a wallet call.
-    Smallest usable box first, unless `wanted` names one."""
+    it is an unspent box at that script, read from the node's index, and never a wallet call;
+    at most OWN_SCAN_LIMIT boxes are read there: when there are more, the box is chosen among
+    those read (a line saying so is added to `notes`), and with none usable among them the
+    keeper box must be named. Smallest usable box first, unless `wanted` names one."""
     def usable(b):
         return (is_p2pk(b["ergoTree"]) and not b["assets"] and not b["additionalRegisters"]
                 and b["ergoTree"] != acc_tree and b["value"] >= need + MIN_BOX and b["boxId"] not in bad
@@ -831,15 +838,18 @@ def pick_keeper_box(node, need, wanted=None, acc_tree=None, bad=(), own_tree=Non
         if b["boxId"] in pool_spent_at(node, b["ergoTree"]):
             raise Fail("the keeper box is already spent by a transaction in the pool")
         return b
-    cands, offset, page = [], 0, 500
+    cands, offset, page, capped = [], 0, 500, False
     while True:
         if own_tree is None:
             items = node.call(f"/wallet/boxes/unspent?minConfirmations=1&minInclusionHeight=0&limit={page}&offset={offset}")
             items = [item["box"] for item in items]
         else:
             if offset >= OWN_SCAN_LIMIT:
-                raise Fail(f"more than {OWN_SCAN_LIMIT:,} boxes at the phrase file's address {node.address_of(own_tree)}; "
-                           "name the keeper box with --own-box-id BOXID")
+                # the cap reached on a full page: one probe tells whether the index ended there
+                more = items_of(node.call(
+                    f"/blockchain/box/unspent/byErgoTree?offset={offset}&limit=1&sortDirection=asc", own_tree))
+                capped = bool(more)
+                break
             items = items_of(node.call(
                 f"/blockchain/box/unspent/byErgoTree?offset={offset}&limit={page}&sortDirection=asc", own_tree)) or []
         for b in items:
@@ -861,7 +871,13 @@ def pick_keeper_box(node, need, wanted=None, acc_tree=None, bad=(), own_tree=Non
         except Fail:
             continue
         if b and usable(b):
+            if capped and notes is not None:
+                notes.append(f"more than {OWN_SCAN_LIMIT:,} boxes at the phrase file's address; the keeper box was "
+                             f"chosen among the first {OWN_SCAN_LIMIT:,}")
             return b
+    if capped:
+        raise Fail(f"more than {OWN_SCAN_LIMIT:,} boxes at the phrase file's address {node.address_of(own_tree)}; "
+                   "name the keeper box with --own-box-id BOXID")
     tail = " (and that was not the keeper box of a merge that was not mined)" if bad else ""
     if own_tree is not None:
         raise Fail(f"there is no confirmed box at the phrase file's address {node.address_of(own_tree)} of at least "
@@ -876,7 +892,13 @@ def pick_keeper_box(node, need, wanted=None, acc_tree=None, bad=(), own_tree=Non
 # Ergo wallet signs it: no node wallet, no API key. Each step follows sigma-rust 0.28 (the crates
 # ergo-lib and ergotree-interpreter), named in each function. The curve arithmetic is plain Python
 # integers: slow next to a library and not constant-time, which a command-line tool run on the
-# keeper's own machine can accept. The secret key lives only inside sign_from_phrase().
+# keeper's own machine can accept. A secret scalar (a key, a BIP32 parent key, the nonce) is
+# multiplied by ec_mul_secret(), which runs the double-and-add over exactly 257 bits whatever the
+# scalar, so the loop's length does not follow the scalar's length; it is not constant-time
+# arithmetic (an addition is still skipped for a zero bit, and Python's integers take time by their
+# values). ec_mul() stays for public scalars (the verifier). The secret key is derived once when the
+# run starts, in phrase_public(), which drops it at once; it is derived again inside
+# sign_from_phrase(), which keeps it only while it signs.
 
 SECP_P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F   # field prime (k256 0.13 field.rs)
 SECP_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141   # group order (k256 0.13 lib.rs)
@@ -916,6 +938,23 @@ def ec_mul(k, p=SECP_G):
             r = ec_add(r, p)
         p = ec_add(p, p)
         k >>= 1
+    return r
+
+
+def ec_mul_secret(k):
+    """k times the generator for a secret k (a key, a BIP32 parent key, the nonce): the same point as
+    ec_mul(k), with the double-and-add run over exactly 257 bits whatever k is, with no early exit.
+    k is taken mod n, then n is added once, or twice when that still leaves 256 bits or fewer, so the
+    scalar always has exactly 257 bits; adding n does not change the point (n times the generator is
+    the point at infinity). This fixes the length of the loop; it is not constant-time arithmetic."""
+    k2 = k % SECP_N + SECP_N
+    if k2.bit_length() <= SECP_N.bit_length():
+        k2 += SECP_N
+    r, p = None, SECP_G
+    for i in range(SECP_N.bit_length() + 1):
+        if (k2 >> i) & 1:
+            r = ec_add(r, p)
+        p = ec_add(p, p)
     return r
 
 
@@ -1026,7 +1065,7 @@ def bip32_child(k, chain, index, hardened):
     while True:
         if hardened and index >= 2**31:
             raise Fail("BIP32 ran out of hardened indexes; use another phrase")
-        data = b"\x00" + k.to_bytes(32, "big") if hardened else ec_bytes(ec_mul(k))
+        data = b"\x00" + k.to_bytes(32, "big") if hardened else ec_bytes(ec_mul_secret(k))
         i = hmac.new(chain, data + ((index | 2**31) if hardened else index).to_bytes(4, "big"), hashlib.sha512).digest()
         il = int.from_bytes(i[:32], "big")
         if il < SECP_N:
@@ -1046,12 +1085,17 @@ def eip3_secret(seed):
 
 def read_phrase_file(path):
     """The phrase file's values, by key. Refused: a missing file, a symbolic link (opened with
-    O_NOFOLLOW), anything but a regular file, a file another user owns, any permission for group or
-    others, or more than PHRASE_FILE_MAX bytes. Lines are KEY=value; a value may be in single or
-    double quotes; blank lines and lines starting with # are skipped; other keys are ignored; a key
-    given twice is refused. Messages name the file, never what is in it."""
+    O_NOFOLLOW), anything but a regular file (opened with O_NONBLOCK, so a named pipe is refused
+    instead of waited on), a file another user owns, any permission for group or others, or more
+    than PHRASE_FILE_MAX bytes. Lines are KEY=value; one leading byte order mark is dropped; an
+    `export ` prefix before the key is accepted; a value may be in single or double quotes, and a
+    quote it opens must close at the end of the value; quote a passphrase that has leading or
+    trailing spaces or a #. Blank lines and lines starting with # are skipped; comments go on their
+    own lines (an unquoted value holding " #" or a tab then # is refused). Any other key starting
+    with KEEPER_ is refused; other keys are ignored; a key given twice is refused. Messages name the
+    file, never what is in it."""
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
     except OSError as e:
         if e.errno == errno.ELOOP:
             raise Fail(f"the phrase file {path} is a symbolic link; refusing to read through it") from None
@@ -1081,16 +1125,29 @@ def read_phrase_file(path):
         text = data.decode("utf-8")
     except UnicodeDecodeError:
         raise Fail(f"the phrase file {path} is not UTF-8 text") from None
+    if text.startswith("\ufeff"):
+        text = text[1:]
     vals = {}
     for line in text.splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, value = (x.strip() for x in line.split("=", 1))
+        if key.startswith("export "):
+            key = key[len("export "):].strip()
         if key not in PHRASE_KEYS:
+            if key.upper().startswith("KEEPER_"):
+                raise Fail(f"the phrase file {path} has a KEEPER_ line that is not KEEPER_MNEMONIC, "
+                           "KEEPER_EXPECTED_ADDRESS or KEEPER_MNEMONIC_PASSWORD; nothing built")
             continue
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+        if value[:1] in ("'", '"'):
+            if len(value) < 2 or value[-1] != value[0]:
+                raise Fail(f"the phrase file {path} has a value that opens a quote it does not close, or has text "
+                           "after the closing quote; nothing built")
             value = value[1:-1]
+        elif " #" in value or "\t#" in value:
+            raise Fail(f'the phrase file {path} has a comment after a value; put comments on their own lines, and '
+                       'quote a value that contains " #"; nothing built')
         if key in vals:
             raise Fail(f"the phrase file {path} sets {key} more than once")
         vals[key] = value
@@ -1109,7 +1166,7 @@ def phrase_key(path):
         check_phrase(phrase, path)
         w = eip3_secret(bip39_seed(phrase, vals.get("KEEPER_MNEMONIC_PASSWORD", "")))
         del phrase
-        return w, ec_bytes(ec_mul(w)), vals.get("KEEPER_EXPECTED_ADDRESS") or None
+        return w, ec_bytes(ec_mul_secret(w)), vals.get("KEEPER_EXPECTED_ADDRESS") or None
     except Fail:
         raise
     except Exception as e:
@@ -1184,13 +1241,13 @@ def schnorr_sign(w, pub, message):
     of (pub, a, message), z = r + e * w mod n; the proof is e (24 bytes) then z (32 bytes). The
     nonce r is fresh from the operating system (secrets), hashed together with the key and the
     message: never reused, never taken from the clock."""
-    if ec_bytes(ec_mul(w)) != pub:
+    if ec_bytes(ec_mul_secret(w)) != pub:
         raise Fail("the key does not belong to the public key to sign for; nothing signed")
     r = 0
     while not r:
         r = int.from_bytes(hashlib.sha512(secrets.token_bytes(64) + w.to_bytes(32, "big") + b2b(message)).digest(),
                            "big") % SECP_N
-    e = fs_challenge(pub, ec_bytes(ec_mul(r)), message)
+    e = fs_challenge(pub, ec_bytes(ec_mul_secret(r)), message)
     z = (r + int.from_bytes(e, "big") * w) % SECP_N
     return e + z.to_bytes(32, "big")
 
@@ -1445,13 +1502,15 @@ def plan(node, fund, tree, a, st=None, start=False):
                    "or that the node declined because it had refused them; "
                    "a node that refused them admits them only beside a signed plain key box: rerun with --own-box "
                    "--api-key-file FILE or --own-box --phrase-file FILE (or --own-box-id BOXID); nothing built.")
-    keeper = None
+    keeper, keeper_notes = None, []
     if a.own_box:
         taken = min(a.fee_nano, fee_ceiling(sel["eligible"]))
         avoid = {x for e in st["funds"].values() for x in e["bad_sponsors"]} if st is not None else set()
-        keeper = pick_keeper_box(node, a.fee_nano - taken, a.own_box_id, tree, avoid, own_tree=phrase_tree_of(a))
+        keeper = pick_keeper_box(node, a.fee_nano - taken, a.own_box_id, tree, avoid, own_tree=phrase_tree_of(a),
+                                 notes=keeper_notes)
     tx, fig = build_merge(chosen, tree, tip, a.fee_nano, keeper)
     lines = summary(node, fund, tree, fig, sel, a, near_rent, oldest)
+    lines += [f"  keeper choice     {n}" for n in keeper_notes]
     lines += left_lines + [f"  scan              {scan_note}"]
     urgent = [b for b in sel["over_cap"] if b["creationHeight"] + RENT_AGE - a.rent_margin <= tip + 1]
     if urgent:
@@ -1468,12 +1527,23 @@ def phrase_tree_of(a):
 
 
 def phrase_note(node, a):
-    """What the run says about the phrase file's address: checked against KEEPER_EXPECTED_ADDRESS, or not."""
+    """What the run says about the phrase file's address: checked against KEEPER_EXPECTED_ADDRESS, or not.
+    The key was compared when the run started; here the node's writing of the derived address must be
+    the very string KEEPER_EXPECTED_ADDRESS gives (same network prefix), or nothing is built. When the
+    node gives no address, the prefix is not compared and the note says so."""
     addr = node.address_of(phrase_tree_of(a))
+    rendered = not addr.startswith("script ")        # address_of's text when the node gave no address
     if a.phrase_expected is not None:
+        if not rendered:
+            return (f"the phrase file {a.phrase_file} gives the key of the KEEPER_EXPECTED_ADDRESS it names "
+                    f"({a.phrase_expected}); the node did not give the address, so its network prefix was not compared")
+        if addr != a.phrase_expected:
+            raise Fail(f"the phrase in {a.phrase_file} gives the key of KEEPER_EXPECTED_ADDRESS {a.phrase_expected}, but "
+                       f"that address is written for another network: this node writes it {addr}; correct the file; "
+                       "nothing built")
         return f"the phrase file {a.phrase_file} gives {addr}, the KEEPER_EXPECTED_ADDRESS it names"
     return (f"the phrase file {a.phrase_file} gives {addr}; the file names no KEEPER_EXPECTED_ADDRESS, so this "
-            "address was not checked against one")
+            f"address was not checked against one; its public key is {a.phrase_pub.hex()}")
 
 
 def summary(node, fund, tree, f, sel, a, near_rent, oldest):
@@ -1574,8 +1644,10 @@ def run_locked(node, a):
             raise Fail(f"the state file {a.state_file} belongs to another chain (genesis box {st['chain'][:12]}..., "
                        f"this node's {chain[:12]}...); it is left as it is")
     phrase = phrase_tree_of(a) is not None
-    if phrase and a.phrase_expected is None:
-        print(f"keeper: {phrase_note(node, a)}.")
+    if phrase:
+        note = phrase_note(node, a)        # refuses an expected address of another network, before anything is built
+        if a.phrase_expected is None:
+            print(f"keeper: {note}.")
     p = plan(node, a.fund, tree, a, st, start=True)
     if "stop" in p:
         print("\n".join(p["stop"]))
@@ -1671,7 +1743,7 @@ def run_locked(node, a):
             raise
         if fs is None:
             more = ("Run again with --own-box-id BOXID naming a different box of your own" if kid else
-                    "Run again with --own-box --api-key-file FILE")
+                    "Run again with --own-box --phrase-file FILE (or --api-key-file FILE)")
         elif not saved:
             more = (f"The state file {a.state_file} could not be written ({save_err}): its record of this merge "
                     f"stays, so the next run waits until height {last_height} and then marks these boxes")
@@ -1682,7 +1754,8 @@ def run_locked(node, a):
             more = (f"These boxes and the keeper box are now marked in {a.state_file}; run again with --own-box-id "
                     "BOXID naming a different box of your own")
         else:
-            more = f"These boxes are now marked in {a.state_file}; run again with --own-box --api-key-file FILE"
+            more = (f"These boxes are now marked in {a.state_file}; run again with --own-box --phrase-file FILE "
+                    "(or --api-key-file FILE)")
         raise Declined(text + ("" if text.endswith(".") else ".") + " " + more) from e
     except Fail as e:
         raise Fail(f"{e}. The outcome of the send is unknown"
@@ -1725,8 +1798,11 @@ def parser():
                     "phrase in FILE, with no node wallet and no API key; the keeper box is a box at the phrase's first "
                     "address (m/44'/429'/0'/0/0). FILE is owner-only (chmod 600), with the line KEEPER_MNEMONIC=<the "
                     "words> and optional lines KEEPER_EXPECTED_ADDRESS=<address> (checked: nothing is built if the "
-                    "phrase gives another key; without it the address is printed, not checked) and "
-                    "KEEPER_MNEMONIC_PASSWORD=<BIP39 passphrase, default none>. The phrase is checked against the "
+                    "phrase gives another key or the address is written for another network; without it the "
+                    "address is printed, not checked) and "
+                    "KEEPER_MNEMONIC_PASSWORD=<BIP39 passphrase, default none>. An export prefix is accepted; any "
+                    "other KEEPER_ key is refused; comments go on their own lines; quote a passphrase that has "
+                    "leading or trailing spaces or a #. The phrase is checked against the "
                     "BIP39 English word list and its checksum. Not with --api-key-file")
     ap.add_argument("--fee", default="0.001", help="the whole miner fee in YOLO (default 0.001, the node's minimum). "
                     "The merge gives at most the contract's ceiling; a keeper box pays the rest")
@@ -1799,8 +1875,21 @@ def check_args(a):
     if a.yes and not a.state_file:
         raise Fail("--yes needs --state-file: unattended runs need a state file so a merge that was not mined is "
                    "not sent again blindly")
+    if a.phrase_file:
+        no_core_dumps()
     a.phrase_pub, a.phrase_expected = phrase_public(a.phrase_file) if a.phrase_file else (None, None)
     return a
+
+
+def no_core_dumps():
+    """With --phrase-file, before the file is first read: no core file (it would hold the phrase, the
+    seed and the key if the process crashed). Where the platform has no such limit, or setting it
+    fails, the run goes on."""
+    try:
+        import resource
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    except Exception:
+        pass
 
 
 def main(argv=None):
