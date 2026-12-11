@@ -10,22 +10,31 @@ Run once per fund; it is a one-shot command, safe to run again or on a timer.
   keeper.py lp --send                    build, print, ask for a typed YES, send
   keeper.py treasury --send --yes --state-file keeper-state.json
                                          unattended (no question; --yes needs a state file)
+  keeper.py lp --own-box --send --phrase-file keeper.env
+                                         add a plain key box of the keeper's, signed here
+                                         from the wallet phrase in keeper.env
   keeper.py lp --own-box --send --api-key-file key.txt
-                                         add a plain key box of the node wallet, signed
+                                         add a plain key box of the node wallet, signed by it
 
 Two layouts, both checked against the compiled contracts:
   A (default, no key needed): inputs = the accumulation boxes; outputs = O0 the merged box
     at the same script (no tokens, no registers), O1 the one miner fee output. Sent unsigned
     through POST /transactions. The fee comes out of the merge, so it must be within the
     contract's ceiling: 0.0005 YOLO for each input of at least 0.025 YOLO beyond the first.
-  B (--own-box): the same, plus one box of the node wallet (plain P2PK, no tokens, no
-    registers) after the accumulation boxes; outputs = O0, O1 change back to that box's
-    address, O2 the miner fee. Signed through the node wallet (/wallet/transaction/sign; the
-    wallet must be unlocked and the API key is read from --api-key-file). The wallet box pays
-    what the ceiling does not cover. Use it for merges of one or two boxes, and to rebuild a
-    merge that was not mined within its window (a node that refused its boxes admits a spend
-    of them only beside a signed plain key box). Before signing, the raw bytes the wallet is
-    given for each input must hash to the box id and hold the box that was checked.
+  B (--own-box): the same, plus one box of the keeper's (plain P2PK, no tokens, no registers)
+    after the accumulation boxes; outputs = O0, O1 change back to that box's address, O2 the
+    miner fee. The keeper box pays what the ceiling does not cover. Use it for merges of one
+    or two boxes, and to rebuild a merge that was not mined within its window (a node that
+    refused its boxes admits a spend of them only beside a signed plain key box). Only the
+    keeper box needs a signature; it is made one of two ways, and exactly one must be given:
+      --phrase-file FILE: signed here, from a wallet phrase kept in FILE (see "Phrase file"
+        below), with no node wallet and no API key. The keeper box is chosen among the
+        unspent boxes at the phrase's first address, read from the node's index.
+      --api-key-file FILE: signed through the node wallet (/wallet/transaction/sign; the
+        wallet must be unlocked and the API key is read from FILE). The keeper box is a box
+        of the node wallet.
+    Either way, before signing, the raw bytes of each input must hash to the box id and hold
+    the box that was checked, and the signed transaction must be the one built.
 
 Choosing boxes, at the current height (the wallet signs at the current height, so a box must
 be old enough there already, not only in the next block):
@@ -50,9 +59,27 @@ be old enough there already, not only in the next block):
 
 Every output is dated with the node's current height; the node must not be behind its own
 header chain. The merge must be mined within the next 10 blocks; a merge not mined by then is
-treated as refused somewhere: rebuild it with --own-box (and a wallet box other than the one
+treated as refused somewhere: rebuild it with --own-box (and a keeper box other than the one
 it carried). Do not run this while a fund signing round (forward) is open: a merge of a box
 the forward names voids the signed forward.
+
+Phrase file (--phrase-file FILE): a text file, owner-only (chmod 600), owned by the user who
+runs the tool and not a symbolic link, with the lines
+  KEEPER_MNEMONIC=<the wallet phrase: 12, 15, 18, 21 or 24 BIP39 English words>
+  KEEPER_EXPECTED_ADDRESS=<the address the phrase must give>   (optional; recommended)
+  KEEPER_MNEMONIC_PASSWORD=<the BIP39 passphrase>               (optional; default none)
+A value may be in single or double quotes; blank lines and lines starting with # are skipped;
+other keys are ignored. The phrase must be lowercase words one space apart, each in the BIP39
+English word list, with a valid BIP39 checksum. The key is the one Ergo wallets give the
+phrase's first address: the BIP39 seed, then BIP32 on secp256k1 along m/44'/429'/0'/0/0
+(EIP-3), the corrected derivation of today's wallets (Ergo issue 1627). With
+KEEPER_EXPECTED_ADDRESS the derived key must be that address's key (its checksum is checked; its
+network prefix is not compared), or nothing is built; without it the tool prints the derived
+address and says that it was not checked against one. Before anything is sent, the proof made
+for the keeper box must pass this tool's own check, the signed transaction's id must be the
+built one's, and the node's check must accept it and give that id.
+The phrase, the seed and the key are never printed, logged or written anywhere; the file is
+read once when the run starts and once more just before signing, and must give the same key.
 
 State file (--state-file, needed with --yes): JSON, written owner-only. Just before a send the
 tool records the merge; a dry run never writes the file. The next run waits (exit 0) while
@@ -67,7 +94,8 @@ pool, and a scan cut by --scan-limit with no merge built).
 
 Python 3.8+, standard library only. The node needs extraIndex = true.
 """
-import argparse, fcntl, hashlib, http.client, ipaddress, json, os, re, sys, tempfile, urllib.error, urllib.parse, urllib.request
+import argparse, errno, fcntl, hashlib, hmac, http.client, ipaddress, json, os, re, secrets, stat, sys, tempfile
+import unicodedata, urllib.error, urllib.parse, urllib.request
 from decimal import Decimal, InvalidOperation
 
 NANO = 10**9
@@ -609,7 +637,7 @@ def build_merge(acc, tree, height, fee, keeper=None):
         if taken < fee:
             raise Fail(f"the merge may give at most {coins(ceiling)} to the miner ({n_el} boxes of at least "
                        f"0.025 YOLO) and the fee is {coins(fee)}: add a box of your own with --own-box "
-                       "(signed by the node wallet), or merge more boxes")
+                       "(signed from a phrase file or by the node wallet), or merge more boxes")
     else:
         check_id(keeper["boxId"])
         if not is_p2pk(keeper["ergoTree"]):
@@ -769,13 +797,17 @@ def pool_spent_at(node, tree):
     return spent
 
 
-def pick_keeper_box(node, need, wanted=None, acc_tree=None, bad=()):
-    """A wallet box of the keeper that pays `need` and gets the rest back: at a plain public key
+def pick_keeper_box(node, need, wanted=None, acc_tree=None, bad=(), own_tree=None):
+    """A box of the keeper that pays `need` and gets the rest back: at a plain public key
     address (P2PK), no tokens, no registers, not spent in the pool, holding at least
-    need + MIN_BOX, and not in `bad` (keeper boxes of merges that were not mined)."""
+    need + MIN_BOX, and not in `bad` (keeper boxes of merges that were not mined). Without
+    `own_tree` it is a box of the node wallet; with `own_tree` (the phrase file's P2PK script)
+    it is an unspent box at that script, read from the node's index, and never a wallet call.
+    Smallest usable box first, unless `wanted` names one."""
     def usable(b):
         return (is_p2pk(b["ergoTree"]) and not b["assets"] and not b["additionalRegisters"]
-                and b["ergoTree"] != acc_tree and b["value"] >= need + MIN_BOX and b["boxId"] not in bad)
+                and b["ergoTree"] != acc_tree and b["value"] >= need + MIN_BOX and b["boxId"] not in bad
+                and (own_tree is None or b["ergoTree"] == own_tree))
 
     if wanted:
         if wanted in bad:
@@ -787,6 +819,9 @@ def pick_keeper_box(node, need, wanted=None, acc_tree=None, bad=()):
             raise Fail(f"box {wanted[:12]} is not unspent on this node")
         if not is_p2pk(b["ergoTree"]):
             raise Fail("the keeper box is not at a plain public key address (P2PK); choose a box that is")
+        if own_tree is not None and b["ergoTree"] != own_tree:
+            raise Fail(f"box {wanted[:12]} is not at the phrase file's address {node.address_of(own_tree)}; only a box "
+                       "of that key can be signed from the phrase file")
         if b["assets"]:
             raise Fail("the keeper box holds tokens; choose a box with none")
         if b["additionalRegisters"]:
@@ -798,9 +833,16 @@ def pick_keeper_box(node, need, wanted=None, acc_tree=None, bad=()):
         return b
     cands, offset, page = [], 0, 500
     while True:
-        items = node.call(f"/wallet/boxes/unspent?minConfirmations=1&minInclusionHeight=0&limit={page}&offset={offset}")
-        for item in items:
-            b = item["box"]
+        if own_tree is None:
+            items = node.call(f"/wallet/boxes/unspent?minConfirmations=1&minInclusionHeight=0&limit={page}&offset={offset}")
+            items = [item["box"] for item in items]
+        else:
+            if offset >= OWN_SCAN_LIMIT:
+                raise Fail(f"more than {OWN_SCAN_LIMIT:,} boxes at the phrase file's address {node.address_of(own_tree)}; "
+                           "name the keeper box with --own-box-id BOXID")
+            items = items_of(node.call(
+                f"/blockchain/box/unspent/byErgoTree?offset={offset}&limit={page}&sortDirection=asc", own_tree)) or []
+        for b in items:
             if usable(b):
                 cands.append(b)
         if len(items) < page:
@@ -820,9 +862,385 @@ def pick_keeper_box(node, need, wanted=None, acc_tree=None, bad=()):
             continue
         if b and usable(b):
             return b
+    tail = " (and that was not the keeper box of a merge that was not mined)" if bad else ""
+    if own_tree is not None:
+        raise Fail(f"there is no confirmed box at the phrase file's address {node.address_of(own_tree)} of at least "
+                   f"{coins(need + MIN_BOX)} without tokens or registers that the pool does not already spend" + tail)
     raise Fail(f"the node wallet has no confirmed P2PK box of at least {coins(need + MIN_BOX)} without tokens "
-               "that the pool does not already spend" + (" (and that was not the keeper box of a merge that was "
-                                                         "not mined)" if bad else ""))
+               "that the pool does not already spend" + tail)
+
+
+# ---------------------------------------------------------------- signing from a phrase file
+#
+# With --phrase-file the keeper box is signed here, from a wallet phrase kept in a file, the way an
+# Ergo wallet signs it: no node wallet, no API key. Each step follows sigma-rust 0.28 (the crates
+# ergo-lib and ergotree-interpreter), named in each function. The curve arithmetic is plain Python
+# integers: slow next to a library and not constant-time, which a command-line tool run on the
+# keeper's own machine can accept. The secret key lives only inside sign_from_phrase().
+
+SECP_P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F   # field prime (k256 0.13 field.rs)
+SECP_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141   # group order (k256 0.13 lib.rs)
+SECP_G = (0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798,  # generator (k256 0.13 affine.rs)
+          0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8)
+# m/44'/429'/0'/0/0: (index, hardened) from the master key down to a wallet's first address
+# (ergo-lib derivation_path.rs: purpose 44', coin 429', account 0', change 0 by EIP-3, address 0)
+EIP3_PATH = ((44, True), (429, True), (0, True), (0, False), (0, False))
+SOUNDNESS_BYTES = 24           # the challenge's size (ergotree-interpreter sigma_protocol.rs)
+PHRASE_KEYS = ("KEEPER_MNEMONIC", "KEEPER_EXPECTED_ADDRESS", "KEEPER_MNEMONIC_PASSWORD")
+PHRASE_FILE_MAX = 65_536       # a phrase file larger than this is refused
+OWN_SCAN_LIMIT = 10_000        # most boxes read at the phrase file's address when choosing the keeper box
+BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+
+def ec_add(p, q):
+    """Point addition on secp256k1 (y^2 = x^3 + 7); None is the point at infinity."""
+    if p is None:
+        return q
+    if q is None:
+        return p
+    if p[0] == q[0]:
+        if (p[1] + q[1]) % SECP_P == 0:
+            return None
+        lam = 3 * p[0] * p[0] * pow(2 * p[1], -1, SECP_P) % SECP_P
+    else:
+        lam = (q[1] - p[1]) * pow(q[0] - p[0], -1, SECP_P) % SECP_P
+    x = (lam * lam - p[0] - q[0]) % SECP_P
+    return x, (lam * (p[0] - x) - p[1]) % SECP_P
+
+
+def ec_mul(k, p=SECP_G):
+    """k times the point p (the generator by default), k taken mod n."""
+    r, k = None, k % SECP_N
+    while k:
+        if k & 1:
+            r = ec_add(r, p)
+        p = ec_add(p, p)
+        k >>= 1
+    return r
+
+
+def ec_bytes(pt):
+    """A point as Ergo writes it (ergo-chain-types ec_point.rs): 33 bytes, compressed (0x02 or 0x03
+    by the parity of y, then x); the point at infinity as 33 zero bytes."""
+    if pt is None:
+        return bytes(33)
+    return bytes([2 + (pt[1] & 1)]) + pt[0].to_bytes(32, "big")
+
+
+def ec_point(b):
+    """The point of a 33-byte compressed public key, or None if the bytes are not one."""
+    if not isinstance(b, bytes) or len(b) != 33 or b[0] not in (2, 3):
+        return None
+    x = int.from_bytes(b[1:], "big")
+    if x >= SECP_P:
+        return None
+    y2 = (pow(x, 3, SECP_P) + 7) % SECP_P
+    y = pow(y2, (SECP_P + 1) // 4, SECP_P)
+    if y * y % SECP_P != y2:
+        return None
+    return x, (y if y & 1 == b[0] & 1 else SECP_P - y)
+
+
+def b58encode(b):
+    n, out = int.from_bytes(b, "big"), ""
+    while n:
+        n, r = divmod(n, 58)
+        out = BASE58[r] + out
+    return "1" * (len(b) - len(b.lstrip(b"\0"))) + out
+
+
+def b58decode(s):
+    n = 0
+    for ch in s:
+        d = BASE58.find(ch)
+        if d < 0:
+            return None
+        n = n * 58 + d
+    return bytes(len(s) - len(s.lstrip("1"))) + n.to_bytes((n.bit_length() + 7) // 8, "big")
+
+
+def p2pk_address(prefix, pub):
+    """An address of a public key (ergotree-ir address.rs): base58 of the prefix byte (network +
+    type 1, plain key), the 33-byte key, and the first 4 bytes of blake2b256 of those two."""
+    body = bytes([prefix]) + pub
+    return b58encode(body + b2b(body)[:4])
+
+
+def address_key(addr):
+    """(prefix byte, 33-byte public key) of a plain key (P2PK) address, or None when it is not one:
+    wrong length, wrong checksum, another address type, or no valid key."""
+    raw = b58decode(addr) if isinstance(addr, str) else None
+    if raw is None or len(raw) != 38 or raw[0] & 0x0F != 1 or b2b(raw[:34])[:4] != raw[34:]:
+        return None
+    if ec_point(raw[1:34]) is None:
+        return None
+    return raw[0], raw[1:34]
+
+
+def check_phrase(phrase, path):
+    """The phrase must be BIP39 English: 12, 15, 18, 21 or 24 lowercase words one space apart, each
+    in the word list, and the last ENT/32 bits must be the first bits of sha256 of the entropy (as
+    ergo-lib mnemonic_generator.rs from_entrophy builds a phrase). Messages name the file and a
+    word's place, never a word."""
+    n = len(phrase.split())
+    if n not in (12, 15, 18, 21, 24):
+        raise Fail(f"the phrase in {path} has {n} words; 12, 15, 18, 21 or 24 expected")
+    if not re.fullmatch(r"[a-z]+(?: [a-z]+)*", phrase):
+        raise Fail(f"the phrase in {path} must be lowercase words one space apart, with nothing else on the line")
+    bits = 0
+    for k, w in enumerate(phrase.split(" "), 1):
+        if w not in BIP39_INDEX:
+            raise Fail(f"word {k} of the phrase in {path} is not in the BIP39 English word list")
+        bits = bits << 11 | BIP39_INDEX[w]
+    cs = n * 11 // 33                     # checksum bits, ENT / 32, where ENT + ENT / 32 = 11 n
+    ent = (bits >> cs).to_bytes(cs * 4, "big")
+    if int.from_bytes(hashlib.sha256(ent).digest(), "big") >> (256 - cs) != bits & ((1 << cs) - 1):
+        raise Fail(f"the phrase in {path} fails the BIP39 checksum: a word is wrong, missing or out of place")
+
+
+def bip39_seed(phrase, password):
+    """ergo-lib mnemonic.rs to_seed: PBKDF2-HMAC-SHA512, 2048 rounds, the phrase as the password and
+    "mnemonic" + the passphrase as the salt, both NFKD-normalised."""
+    return hashlib.pbkdf2_hmac("sha512", unicodedata.normalize("NFKD", phrase).encode("utf-8"),
+                               ("mnemonic" + unicodedata.normalize("NFKD", password)).encode("utf-8"), 2048)
+
+
+def bip32_master(seed):
+    """ergo-lib ext_secret_key.rs derive_master: HMAC-SHA512 keyed "Bitcoin seed" over the seed; the
+    left half is the key, the right half the chain code. A key outside 1 .. n-1 is refused (the
+    reference refuses n and above; a key of 0 has no address either)."""
+    i = hmac.new(b"Bitcoin seed", seed, hashlib.sha512).digest()
+    k = int.from_bytes(i[:32], "big")
+    if not 0 < k < SECP_N:
+        raise Fail("the phrase gives no valid master key; use another phrase")
+    return k, i[32:]
+
+
+def bip32_child(k, chain, index, hardened):
+    """ergo-lib ext_secret_key.rs child: HMAC-SHA512 keyed by the chain code over, for a hardened
+    index, 0x00 and the parent key as exactly 32 bytes (the fixed form of Ergo issue 1627, not the
+    older shortened one), or else the parent's compressed public key; then the index as 4 bytes
+    big-endian, the top bit set when hardened. The child key is the left half plus the parent key,
+    mod n. As in the reference (BIP32), a left half of n or more, or a child key of 0, moves on to
+    the next index."""
+    while True:
+        if hardened and index >= 2**31:
+            raise Fail("BIP32 ran out of hardened indexes; use another phrase")
+        data = b"\x00" + k.to_bytes(32, "big") if hardened else ec_bytes(ec_mul(k))
+        i = hmac.new(chain, data + ((index | 2**31) if hardened else index).to_bytes(4, "big"), hashlib.sha512).digest()
+        il = int.from_bytes(i[:32], "big")
+        if il < SECP_N:
+            child = (il + k) % SECP_N
+            if child:
+                return child, i[32:]
+        index += 1
+
+
+def eip3_secret(seed):
+    """The secret key of a wallet's first address: m/44'/429'/0'/0/0 from the seed."""
+    k, chain = bip32_master(seed)
+    for index, hardened in EIP3_PATH:
+        k, chain = bip32_child(k, chain, index, hardened)
+    return k
+
+
+def read_phrase_file(path):
+    """The phrase file's values, by key. Refused: a missing file, a symbolic link (opened with
+    O_NOFOLLOW), anything but a regular file, a file another user owns, any permission for group or
+    others, or more than PHRASE_FILE_MAX bytes. Lines are KEY=value; a value may be in single or
+    double quotes; blank lines and lines starting with # are skipped; other keys are ignored; a key
+    given twice is refused. Messages name the file, never what is in it."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            raise Fail(f"the phrase file {path} is a symbolic link; refusing to read through it") from None
+        if e.errno == errno.ENOENT:
+            raise Fail(f"the phrase file {path} does not exist") from None
+        raise Fail(f"the phrase file {path} cannot be opened ({e.strerror})") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise Fail(f"the phrase file {path} is not a regular file")
+        if st.st_uid != os.geteuid():
+            raise Fail(f"the phrase file {path} is owned by another user; it must be the keeper user's own")
+        if st.st_mode & 0o077:
+            raise Fail(f"the phrase file {path} is open to group or others (mode {stat.S_IMODE(st.st_mode):o}); "
+                       f"it must be owner-only: chmod 600 {path}")
+        data = b""
+        while len(data) <= PHRASE_FILE_MAX:
+            chunk = os.read(fd, PHRASE_FILE_MAX + 1 - len(data))
+            if not chunk:
+                break
+            data += chunk
+    finally:
+        os.close(fd)
+    if len(data) > PHRASE_FILE_MAX:
+        raise Fail(f"the phrase file {path} is larger than {PHRASE_FILE_MAX:,} bytes; refusing it")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Fail(f"the phrase file {path} is not UTF-8 text") from None
+    vals = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = (x.strip() for x in line.split("=", 1))
+        if key not in PHRASE_KEYS:
+            continue
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+            value = value[1:-1]
+        if key in vals:
+            raise Fail(f"the phrase file {path} sets {key} more than once")
+        vals[key] = value
+    return vals
+
+
+def phrase_key(path):
+    """(secret key, 33-byte public key, KEEPER_EXPECTED_ADDRESS or None) from the phrase file. Only
+    sign_from_phrase() keeps the secret, and only while it signs; every other caller drops it at
+    once. Any failure is a Fail that names the file and nothing of its content."""
+    try:
+        vals = read_phrase_file(path)
+        phrase = vals.get("KEEPER_MNEMONIC", "")
+        if not phrase:
+            raise Fail(f"the phrase file {path} has no KEEPER_MNEMONIC line, or it is empty")
+        check_phrase(phrase, path)
+        w = eip3_secret(bip39_seed(phrase, vals.get("KEEPER_MNEMONIC_PASSWORD", "")))
+        del phrase
+        return w, ec_bytes(ec_mul(w)), vals.get("KEEPER_EXPECTED_ADDRESS") or None
+    except Fail:
+        raise
+    except Exception as e:
+        raise Fail(f"the phrase file {path} could not be used ({type(e).__name__})") from None
+
+
+def phrase_public(path):
+    """The phrase file checked when the run starts: (public key, expected address or None). With
+    KEEPER_EXPECTED_ADDRESS the derived key must be that address's key, or nothing is built. No
+    secret is kept."""
+    w, pub, expected = phrase_key(path)
+    del w
+    if expected is not None:
+        got = address_key(expected)
+        if got is None:
+            raise Fail(f"KEEPER_EXPECTED_ADDRESS in the phrase file {path} is not a valid plain key (P2PK) address; "
+                       "nothing built")
+        if got[1] != pub:
+            raise Fail(f"the phrase in {path} gives the address {p2pk_address(got[0], pub)}, not KEEPER_EXPECTED_ADDRESS "
+                       f"{expected}; nothing built")
+    return pub, expected
+
+
+def p2pk_tree(pub):
+    return "0008cd" + pub.hex()
+
+
+def tx_bytes_to_sign(tx):
+    """The bytes a signature covers, and whose blake2b256 is the transaction id (ergo-lib
+    transaction.rs bytes_to_sign and sigma_serialize, input.rs, prover_result.rs, ergo_box.rs): the
+    number of inputs; each input's box id, an empty proof (0x00) and its context extension (empty
+    here: 0x00); the data inputs; the table of token ids (empty: no output here holds tokens); then
+    each output: value, script, creation height, 0x00 for no tokens, 0x00 for no registers. The
+    counts and numbers are VLQ. Anything this tool never builds is refused."""
+    out = bytearray(vlq(len(tx["inputs"])))
+    for i in tx["inputs"]:
+        ext = i["extension"] if "extension" in i else (i.get("spendingProof") or {}).get("extension")
+        if ext:
+            raise Fail("an input carries a context extension; this tool signs only inputs without one")
+        out += bytes.fromhex(check_id(i["boxId"])) + b"\x00\x00"
+    dis = tx.get("dataInputs") or []
+    out += vlq(len(dis))
+    for d in dis:
+        out += bytes.fromhex(check_id(d["boxId"]))
+    out += vlq(0)
+    out += vlq(len(tx["outputs"]))
+    for o in tx["outputs"]:
+        if o["assets"] or o["additionalRegisters"]:
+            raise Fail("an output carries tokens or registers; this tool signs only outputs without")
+        if not is_int(o["value"]) or o["value"] <= 0 or not is_int(o["creationHeight"]) or o["creationHeight"] < 0:
+            raise Fail("an output has a bad value or creation height")
+        out += vlq(o["value"]) + bytes.fromhex(check_hex(o["ergoTree"], "ergoTree")) + vlq(o["creationHeight"]) + b"\x00\x00"
+    return bytes(out)
+
+
+def fs_challenge(pub, commitment, message):
+    """The challenge of a proof for one plain key (ergotree-interpreter fiat_shamir.rs
+    fiat_shamir_tree_to_bytes and prover.rs steps 7 and 8): 0x01 (a leaf), the statement's length as
+    2 bytes big-endian, the statement, the commitment's length the same way, the commitment, then
+    the message; the challenge is the first 24 bytes of blake2b256 of all that. The statement is
+    written as an ErgoTree with header 0x10 (version 0, constants segregated), one constant (0x01),
+    of type SigmaProp (0x08), a ProveDlog (0xcd) of the 33-byte key, and a root that is the
+    placeholder of constant 0 (0x73 0x00)."""
+    prop = b"\x10\x01\x08\xcd" + pub + b"\x73\x00"
+    s = b"\x01" + len(prop).to_bytes(2, "big") + prop + len(commitment).to_bytes(2, "big") + commitment + message
+    return b2b(s)[:SOUNDNESS_BYTES]
+
+
+def schnorr_sign(w, pub, message):
+    """A proof that the signer knows the key of `pub` (ergotree-interpreter dlog_protocol.rs
+    first_message and second_message, sig_serializer.rs serialize_sig): a = g^r, e = the challenge
+    of (pub, a, message), z = r + e * w mod n; the proof is e (24 bytes) then z (32 bytes). The
+    nonce r is fresh from the operating system (secrets), hashed together with the key and the
+    message: never reused, never taken from the clock."""
+    if ec_bytes(ec_mul(w)) != pub:
+        raise Fail("the key does not belong to the public key to sign for; nothing signed")
+    r = 0
+    while not r:
+        r = int.from_bytes(hashlib.sha512(secrets.token_bytes(64) + w.to_bytes(32, "big") + b2b(message)).digest(),
+                           "big") % SECP_N
+    e = fs_challenge(pub, ec_bytes(ec_mul(r)), message)
+    z = (r + int.from_bytes(e, "big") * w) % SECP_N
+    return e + z.to_bytes(32, "big")
+
+
+def schnorr_verify(pub, message, proof):
+    """ergotree-interpreter verifier.rs for one plain key: read e (24 bytes) and z (32 bytes),
+    compute a = g^z * pub^-e (dlog_protocol.rs compute_commitment), and accept when the challenge of
+    (pub, a, message) is e. Stricter than the reference, which reads a short z as if padded and
+    reduces z mod n: here the proof must be exactly 56 bytes and z below n."""
+    h = ec_point(pub)
+    if h is None or not isinstance(proof, bytes) or len(proof) != SOUNDNESS_BYTES + 32:
+        return False
+    e, z = proof[:SOUNDNESS_BYTES], int.from_bytes(proof[SOUNDNESS_BYTES:], "big")
+    if z >= SECP_N:
+        return False
+    a = ec_add(ec_mul(z), ec_mul(SECP_N - int.from_bytes(e, "big"), h))
+    return hmac.compare_digest(fs_challenge(pub, ec_bytes(a), message), e)
+
+
+def sign_from_phrase(tx, inputs, a):
+    """Layout B signed here from the phrase file: (signed transaction, its id). The keeper box, the
+    last input, must be at the phrase's key; the accumulation boxes take an empty proof. The file is
+    read again and must give the key the run started with. The proof must pass schnorr_verify, and
+    the signed transaction's id must be the built one's; otherwise nothing goes further."""
+    if [i["boxId"] for i in tx["inputs"]] != [b["boxId"] for b in inputs]:
+        raise Fail("the inputs do not match the boxes checked; nothing signed")
+    if inputs[-1]["ergoTree"] != p2pk_tree(a.phrase_pub):
+        raise Fail("the keeper box is not at the phrase file's address; nothing signed")
+    message = tx_bytes_to_sign(tx)
+    built_id = b2b(message).hex()
+    w, pub, _ = phrase_key(a.phrase_file)
+    try:
+        if pub != a.phrase_pub:
+            raise Fail(f"the phrase file {a.phrase_file} gives another key than when the run started; nothing signed")
+        proof = schnorr_sign(w, pub, message)
+    finally:
+        del w
+    if not schnorr_verify(pub, message, proof):
+        raise Fail("the proof made from the phrase file does not pass this tool's check; nothing sent")
+    last = len(tx["inputs"]) - 1
+    signed = {"inputs": [{"boxId": i["boxId"], "spendingProof": {"proofBytes": proof.hex() if k == last else "",
+                                                                  "extension": {}}}
+                         for k, i in enumerate(tx["inputs"])],
+              "dataInputs": [], "outputs": [dict(o) for o in tx["outputs"]]}
+    again = tx_bytes_to_sign(signed)
+    if b2b(again).hex() != built_id:
+        raise Fail("the signed transaction's id is not the built transaction's; not sent")
+    if not schnorr_verify(pub, again, bytes.fromhex(signed["inputs"][last]["spendingProof"]["proofBytes"])):
+        raise Fail("the proof in the signed transaction does not pass this tool's check; not sent")
+    return signed, built_id
 
 
 # ---------------------------------------------------------------- state file
@@ -1026,12 +1444,12 @@ def plan(node, fund, tree, a, st=None, start=False):
         raise Fail(f"{head} {len(sus)} box(es) of this batch were in a merge that was not mined within its window, "
                    "or that the node declined because it had refused them; "
                    "a node that refused them admits them only beside a signed plain key box: rerun with --own-box "
-                   "--api-key-file FILE (or --own-box-id BOXID); nothing built.")
+                   "--api-key-file FILE or --own-box --phrase-file FILE (or --own-box-id BOXID); nothing built.")
     keeper = None
     if a.own_box:
         taken = min(a.fee_nano, fee_ceiling(sel["eligible"]))
         avoid = {x for e in st["funds"].values() for x in e["bad_sponsors"]} if st is not None else set()
-        keeper = pick_keeper_box(node, a.fee_nano - taken, a.own_box_id, tree, avoid)
+        keeper = pick_keeper_box(node, a.fee_nano - taken, a.own_box_id, tree, avoid, own_tree=phrase_tree_of(a))
     tx, fig = build_merge(chosen, tree, tip, a.fee_nano, keeper)
     lines = summary(node, fund, tree, fig, sel, a, near_rent, oldest)
     lines += left_lines + [f"  scan              {scan_note}"]
@@ -1043,8 +1461,24 @@ def plan(node, fund, tree, a, st=None, start=False):
             "keeper": keeper, "tip": tip}
 
 
+def phrase_tree_of(a):
+    """The phrase file's plain key script with --phrase-file, else None."""
+    pub = getattr(a, "phrase_pub", None)
+    return p2pk_tree(pub) if pub is not None else None
+
+
+def phrase_note(node, a):
+    """What the run says about the phrase file's address: checked against KEEPER_EXPECTED_ADDRESS, or not."""
+    addr = node.address_of(phrase_tree_of(a))
+    if a.phrase_expected is not None:
+        return f"the phrase file {a.phrase_file} gives {addr}, the KEEPER_EXPECTED_ADDRESS it names"
+    return (f"the phrase file {a.phrase_file} gives {addr}; the file names no KEEPER_EXPECTED_ADDRESS, so this "
+            "address was not checked against one")
+
+
 def summary(node, fund, tree, f, sel, a, near_rent, oldest):
-    lay = "B, with a box of the keeper's own, signed by the node wallet" if f["keeper_in"] is not None \
+    signer = "signed from the phrase file" if phrase_tree_of(a) is not None else "signed by the node wallet"
+    lay = f"B, with a box of the keeper's own, {signer}" if f["keeper_in"] is not None \
         else "A, accumulation boxes only, sent unsigned"
     L = [f"{NAMES[fund]} accumulation: MERGE (layout {lay})",
          f"  boxes in          {f['boxes']} ({f['eligible']} of at least 0.025 YOLO, {f['dust']} dust)",
@@ -1057,6 +1491,8 @@ def summary(node, fund, tree, f, sel, a, near_rent, oldest):
         L.append(f"  keeper box        {coins(f['keeper_in'])} from {node.address_of(f['keeper_tree'])} "
                  f"(box {f['keeper_id']}): pays "
                  f"{coins(f['keeper_pays'])}, gets back {coins(f['keeper_change'])} (output 1)")
+        if phrase_tree_of(a) is not None:
+            L.append(f"  signer            {phrase_note(node, a)}")
     else:
         L.append("  keeper box        none")
     L.append(f"  size              {f['size']:,} bytes, computed (relay limit {SIZE_LIMIT:,})"
@@ -1137,6 +1573,9 @@ def run_locked(node, a):
         elif st["chain"] != chain:
             raise Fail(f"the state file {a.state_file} belongs to another chain (genesis box {st['chain'][:12]}..., "
                        f"this node's {chain[:12]}...); it is left as it is")
+    phrase = phrase_tree_of(a) is not None
+    if phrase and a.phrase_expected is None:
+        print(f"keeper: {phrase_note(node, a)}.")
     p = plan(node, a.fund, tree, a, st, start=True)
     if "stop" in p:
         print("\n".join(p["stop"]))
@@ -1146,6 +1585,8 @@ def run_locked(node, a):
         # only the id and does not apply the node's minimum fee, which audit() checks.
         txid = node.call("/transactions/check", unsigned_for_send(p["tx"]))
         p["lines"].append(f"  node check        accepted by this node's check (id {txid})")
+    elif phrase:
+        p["lines"].append("  node check        after signing (the keeper box is signed from the phrase file first)")
     else:
         p["lines"].append("  node check        after signing (the wallet must sign the keeper box first)")
     if not a.send:
@@ -1169,6 +1610,7 @@ def run_locked(node, a):
     else:
         raise Fail("the chain moved too fast to send the merge within its window; run again")
     tx = p["tx"]
+    local_id = None
     if p["keeper"] is None:
         signed = unsigned_for_send(tx)
     else:
@@ -1177,12 +1619,18 @@ def run_locked(node, a):
         raws = [node.raw(i["boxId"]) for i in tx["inputs"]]
         for b, r in zip(p["inputs"], raws):
             check_raw(b, r)
-        signed = node.call("/wallet/transaction/sign", {"tx": tx, "inputsRaw": raws, "dataInputsRaw": []})
+        if phrase:
+            signed, local_id = sign_from_phrase(tx, p["inputs"], a)
+        else:
+            signed = node.call("/wallet/transaction/sign", {"tx": tx, "inputsRaw": raws, "dataInputsRaw": []})
         same_transaction(tx, signed)
         audit({"inputs": signed["inputs"], "dataInputs": signed.get("dataInputs") or [],
                "outputs": [{k: o[k] for k in ("value", "ergoTree", "creationHeight", "assets", "additionalRegisters")}
                            for o in signed["outputs"]]}, p["inputs"], tree)
     checked = node.call("/transactions/check", signed)
+    if local_id is not None and checked != local_id:
+        raise Fail(f"the node's check gives the id {checked}, but this tool computed {local_id} for the transaction it "
+                   "signed; not sent")
     f = p["fig"]
     fs = st["funds"][a.fund] if st is not None else None
     acc_ids = [b["boxId"] for b in p["inputs"] if b["ergoTree"] == tree]
@@ -1252,12 +1700,13 @@ def run_locked(node, a):
     if p["keeper"] is None:
         print("If it is not in a block by then, treat it as refused somewhere: its boxes may be refused by the miner "
               "that met it. Once it has left the pool, rebuild it with a signed box of your own: "
-              f"keeper.py {a.fund} --own-box --send --api-key-file FILE")
+              f"keeper.py {a.fund} --own-box --send --phrase-file FILE (or --api-key-file FILE)")
     else:
         kid = p["keeper"]["boxId"]
+        how = "--phrase-file FILE" if phrase else "--api-key-file FILE"
         print(f"If it is not in a block by then, treat it as refused somewhere: its boxes and its keeper box {kid} "
               "may be refused by the miner that met it. Once it has left the pool, rebuild it with a different box "
-              f"of your own: keeper.py {a.fund} --own-box-id BOXID --send --api-key-file FILE (BOXID not {kid})")
+              f"of your own: keeper.py {a.fund} --own-box-id BOXID --send {how} (BOXID not {kid})")
 
 
 def parser():
@@ -1270,13 +1719,21 @@ def parser():
                                         "module docstring for the whole rule.")
     ap.add_argument("fund", choices=["treasury", "lp"], help="which fund's accumulation boxes to merge")
     ap.add_argument("--node", default="http://127.0.0.1:9153", help="the node's API address (default %(default)s)")
-    ap.add_argument("--api-key-file", help="file holding the node API key; needed only with --own-box")
+    ap.add_argument("--api-key-file", help="file holding the node API key: with --own-box, the keeper box is a box "
+                    "of the node wallet, signed by it. Not with --phrase-file")
+    ap.add_argument("--phrase-file", metavar="FILE", help="with --own-box, sign the keeper box here from the wallet "
+                    "phrase in FILE, with no node wallet and no API key; the keeper box is a box at the phrase's first "
+                    "address (m/44'/429'/0'/0/0). FILE is owner-only (chmod 600), with the line KEEPER_MNEMONIC=<the "
+                    "words> and optional lines KEEPER_EXPECTED_ADDRESS=<address> (checked: nothing is built if the "
+                    "phrase gives another key; without it the address is printed, not checked) and "
+                    "KEEPER_MNEMONIC_PASSWORD=<BIP39 passphrase, default none>. The phrase is checked against the "
+                    "BIP39 English word list and its checksum. Not with --api-key-file")
     ap.add_argument("--fee", default="0.001", help="the whole miner fee in YOLO (default 0.001, the node's minimum). "
                     "The merge gives at most the contract's ceiling; a keeper box pays the rest")
-    ap.add_argument("--own-box", action="store_true", help="add a box of the node wallet (plain key, no tokens, "
-                    "no registers), "
-                    "signed by the wallet (layout B). Off by default (layout A, unsigned)")
-    ap.add_argument("--own-box-id", metavar="BOXID", help="the wallet box to add (implies --own-box; default: the "
+    ap.add_argument("--own-box", action="store_true", help="add a box of the keeper's own (plain key, no tokens, "
+                    "no registers), signed from --phrase-file or by the node wallet with --api-key-file (layout B; "
+                    "exactly one of the two). Off by default (layout A, unsigned)")
+    ap.add_argument("--own-box-id", metavar="BOXID", help="the keeper box to add (implies --own-box; default: the "
                     "smallest usable one)")
     ap.add_argument("--max-boxes", type=int, default=50, help="most accumulation boxes in one merge (default 50, "
                     f"at most {MAX_BOXES_LIMIT}: the cost grows faster than the box count (about 2.8 times from 100 "
@@ -1305,7 +1762,8 @@ def parser():
 
 
 def check_args(a):
-    """Validate the options before any node call; fills fee_nano and reserve_min_nano."""
+    """Validate the options before any node call; fills fee_nano, reserve_min_nano, and phrase_pub and
+    phrase_expected (None without --phrase-file, whose file is read and checked here)."""
     a.fee_nano = to_nano(a.fee)
     a.reserve_min_nano = to_nano(a.reserve_min_box)
     if a.fee_nano < NODE_MIN_FEE:
@@ -1329,13 +1787,19 @@ def check_args(a):
     if a.own_box_id:
         check_id(a.own_box_id)
         a.own_box = True
-    if a.own_box and not a.api_key_file:
-        raise Fail("--own-box signs through the node wallet, which needs --api-key-file")
+    if a.api_key_file and a.phrase_file:
+        raise Fail("--api-key-file and --phrase-file are two ways to sign the keeper box; give one, not both")
+    if a.phrase_file and not a.own_box:
+        raise Fail("--phrase-file signs a keeper box: it needs --own-box or --own-box-id")
+    if a.own_box and not a.api_key_file and not a.phrase_file:
+        raise Fail("--own-box needs a way to sign the keeper box: --phrase-file FILE (a wallet phrase kept in a file) "
+                   "or --api-key-file FILE (the node wallet)")
     if a.yes and not a.send:
         raise Fail("--yes is for --send only")
     if a.yes and not a.state_file:
         raise Fail("--yes needs --state-file: unattended runs need a state file so a merge that was not mined is "
                    "not sent again blindly")
+    a.phrase_pub, a.phrase_expected = phrase_public(a.phrase_file) if a.phrase_file else (None, None)
     return a
 
 
@@ -1360,6 +1824,139 @@ def main(argv=None):
         print(f"keeper: {type(e).__name__}: {e}", file=sys.stderr)
         return 1
     return 0
+
+
+# The BIP39 English word list, copied from sigma-rust (ergo-lib 0.28.0, src/wallet/wordlist/english.txt,
+# sha256 2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda over the file); the bip39 2.2.2
+# crate's list (src/language/english.rs) is the same 2,048 words. The tests check the copy.
+BIP39_WORDS = tuple("""
+abandon ability able about above absent absorb abstract absurd abuse access accident account accuse achieve
+acid acoustic acquire across act action actor actress actual adapt add addict address adjust admit adult
+advance advice aerobic affair afford afraid again age agent agree ahead aim air airport aisle alarm album
+alcohol alert alien all alley allow almost alone alpha already also alter always amateur amazing among
+amount amused analyst anchor ancient anger angle angry animal ankle announce annual another answer antenna
+antique anxiety any apart apology appear apple approve april arch arctic area arena argue arm armed armor
+army around arrange arrest arrive arrow art artefact artist artwork ask aspect assault asset assist assume
+asthma athlete atom attack attend attitude attract auction audit august aunt author auto autumn average
+avocado avoid awake aware away awesome awful awkward axis baby bachelor bacon badge bag balance balcony
+ball bamboo banana banner bar barely bargain barrel base basic basket battle beach bean beauty because
+become beef before begin behave behind believe below belt bench benefit best betray better between beyond
+bicycle bid bike bind biology bird birth bitter black blade blame blanket blast bleak bless blind blood
+blossom blouse blue blur blush board boat body boil bomb bone bonus book boost border boring borrow boss
+bottom bounce box boy bracket brain brand brass brave bread breeze brick bridge brief bright bring brisk
+broccoli broken bronze broom brother brown brush bubble buddy budget buffalo build bulb bulk bullet bundle
+bunker burden burger burst bus business busy butter buyer buzz cabbage cabin cable cactus cage cake call
+calm camera camp can canal cancel candy cannon canoe canvas canyon capable capital captain car carbon card
+cargo carpet carry cart case cash casino castle casual cat catalog catch category cattle caught cause
+caution cave ceiling celery cement census century cereal certain chair chalk champion change chaos chapter
+charge chase chat cheap check cheese chef cherry chest chicken chief child chimney choice choose chronic
+chuckle chunk churn cigar cinnamon circle citizen city civil claim clap clarify claw clay clean clerk
+clever click client cliff climb clinic clip clock clog close cloth cloud clown club clump cluster clutch
+coach coast coconut code coffee coil coin collect color column combine come comfort comic common company
+concert conduct confirm congress connect consider control convince cook cool copper copy coral core corn
+correct cost cotton couch country couple course cousin cover coyote crack cradle craft cram crane crash
+crater crawl crazy cream credit creek crew cricket crime crisp critic crop cross crouch crowd crucial cruel
+cruise crumble crunch crush cry crystal cube culture cup cupboard curious current curtain curve cushion
+custom cute cycle dad damage damp dance danger daring dash daughter dawn day deal debate debris decade
+december decide decline decorate decrease deer defense define defy degree delay deliver demand demise
+denial dentist deny depart depend deposit depth deputy derive describe desert design desk despair destroy
+detail detect develop device devote diagram dial diamond diary dice diesel diet differ digital dignity
+dilemma dinner dinosaur direct dirt disagree discover disease dish dismiss disorder display distance divert
+divide divorce dizzy doctor document dog doll dolphin domain donate donkey donor door dose double dove
+draft dragon drama drastic draw dream dress drift drill drink drip drive drop drum dry duck dumb dune
+during dust dutch duty dwarf dynamic eager eagle early earn earth easily east easy echo ecology economy
+edge edit educate effort egg eight either elbow elder electric elegant element elephant elevator elite else
+embark embody embrace emerge emotion employ empower empty enable enact end endless endorse enemy energy
+enforce engage engine enhance enjoy enlist enough enrich enroll ensure enter entire entry envelope episode
+equal equip era erase erode erosion error erupt escape essay essence estate eternal ethics evidence evil
+evoke evolve exact example excess exchange excite exclude excuse execute exercise exhaust exhibit exile
+exist exit exotic expand expect expire explain expose express extend extra eye eyebrow fabric face faculty
+fade faint faith fall false fame family famous fan fancy fantasy farm fashion fat fatal father fatigue
+fault favorite feature february federal fee feed feel female fence festival fetch fever few fiber fiction
+field figure file film filter final find fine finger finish fire firm first fiscal fish fit fitness fix
+flag flame flash flat flavor flee flight flip float flock floor flower fluid flush fly foam focus fog foil
+fold follow food foot force forest forget fork fortune forum forward fossil foster found fox fragile frame
+frequent fresh friend fringe frog front frost frown frozen fruit fuel fun funny furnace fury future gadget
+gain galaxy gallery game gap garage garbage garden garlic garment gas gasp gate gather gauge gaze general
+genius genre gentle genuine gesture ghost giant gift giggle ginger giraffe girl give glad glance glare
+glass glide glimpse globe gloom glory glove glow glue goat goddess gold good goose gorilla gospel gossip
+govern gown grab grace grain grant grape grass gravity great green grid grief grit grocery group grow grunt
+guard guess guide guilt guitar gun gym habit hair half hammer hamster hand happy harbor hard harsh harvest
+hat have hawk hazard head health heart heavy hedgehog height hello helmet help hen hero hidden high hill
+hint hip hire history hobby hockey hold hole holiday hollow home honey hood hope horn horror horse hospital
+host hotel hour hover hub huge human humble humor hundred hungry hunt hurdle hurry hurt husband hybrid ice
+icon idea identify idle ignore ill illegal illness image imitate immense immune impact impose improve
+impulse inch include income increase index indicate indoor industry infant inflict inform inhale inherit
+initial inject injury inmate inner innocent input inquiry insane insect inside inspire install intact
+interest into invest invite involve iron island isolate issue item ivory jacket jaguar jar jazz jealous
+jeans jelly jewel job join joke journey joy judge juice jump jungle junior junk just kangaroo keen keep
+ketchup key kick kid kidney kind kingdom kiss kit kitchen kite kitten kiwi knee knife knock know lab label
+labor ladder lady lake lamp language laptop large later latin laugh laundry lava law lawn lawsuit layer
+lazy leader leaf learn leave lecture left leg legal legend leisure lemon lend length lens leopard lesson
+letter level liar liberty library license life lift light like limb limit link lion liquid list little live
+lizard load loan lobster local lock logic lonely long loop lottery loud lounge love loyal lucky luggage
+lumber lunar lunch luxury lyrics machine mad magic magnet maid mail main major make mammal man manage
+mandate mango mansion manual maple marble march margin marine market marriage mask mass master match
+material math matrix matter maximum maze meadow mean measure meat mechanic medal media melody melt member
+memory mention menu mercy merge merit merry mesh message metal method middle midnight milk million mimic
+mind minimum minor minute miracle mirror misery miss mistake mix mixed mixture mobile model modify mom
+moment monitor monkey monster month moon moral more morning mosquito mother motion motor mountain mouse
+move movie much muffin mule multiply muscle museum mushroom music must mutual myself mystery myth naive
+name napkin narrow nasty nation nature near neck need negative neglect neither nephew nerve nest net
+network neutral never news next nice night noble noise nominee noodle normal north nose notable note
+nothing notice novel now nuclear number nurse nut oak obey object oblige obscure observe obtain obvious
+occur ocean october odor off offer office often oil okay old olive olympic omit once one onion online only
+open opera opinion oppose option orange orbit orchard order ordinary organ orient original orphan ostrich
+other outdoor outer output outside oval oven over own owner oxygen oyster ozone pact paddle page pair
+palace palm panda panel panic panther paper parade parent park parrot party pass patch path patient patrol
+pattern pause pave payment peace peanut pear peasant pelican pen penalty pencil people pepper perfect
+permit person pet phone photo phrase physical piano picnic picture piece pig pigeon pill pilot pink pioneer
+pipe pistol pitch pizza place planet plastic plate play please pledge pluck plug plunge poem poet point
+polar pole police pond pony pool popular portion position possible post potato pottery poverty powder power
+practice praise predict prefer prepare present pretty prevent price pride primary print priority prison
+private prize problem process produce profit program project promote proof property prosper protect proud
+provide public pudding pull pulp pulse pumpkin punch pupil puppy purchase purity purpose purse push put
+puzzle pyramid quality quantum quarter question quick quit quiz quote rabbit raccoon race rack radar radio
+rail rain raise rally ramp ranch random range rapid rare rate rather raven raw razor ready real reason
+rebel rebuild recall receive recipe record recycle reduce reflect reform refuse region regret regular
+reject relax release relief rely remain remember remind remove render renew rent reopen repair repeat
+replace report require rescue resemble resist resource response result retire retreat return reunion reveal
+review reward rhythm rib ribbon rice rich ride ridge rifle right rigid ring riot ripple risk ritual rival
+river road roast robot robust rocket romance roof rookie room rose rotate rough round route royal rubber
+rude rug rule run runway rural sad saddle sadness safe sail salad salmon salon salt salute same sample sand
+satisfy satoshi sauce sausage save say scale scan scare scatter scene scheme school science scissors
+scorpion scout scrap screen script scrub sea search season seat second secret section security seed seek
+segment select sell seminar senior sense sentence series service session settle setup seven shadow shaft
+shallow share shed shell sheriff shield shift shine ship shiver shock shoe shoot shop short shoulder shove
+shrimp shrug shuffle shy sibling sick side siege sight sign silent silk silly silver similar simple since
+sing siren sister situate six size skate sketch ski skill skin skirt skull slab slam sleep slender slice
+slide slight slim slogan slot slow slush small smart smile smoke smooth snack snake snap sniff snow soap
+soccer social sock soda soft solar soldier solid solution solve someone song soon sorry sort soul sound
+soup source south space spare spatial spawn speak special speed spell spend sphere spice spider spike spin
+spirit split spoil sponsor spoon sport spot spray spread spring spy square squeeze squirrel stable stadium
+staff stage stairs stamp stand start state stay steak steel stem step stereo stick still sting stock
+stomach stone stool story stove strategy street strike strong struggle student stuff stumble style subject
+submit subway success such sudden suffer sugar suggest suit summer sun sunny sunset super supply supreme
+sure surface surge surprise surround survey suspect sustain swallow swamp swap swarm swear sweet swift swim
+swing switch sword symbol symptom syrup system table tackle tag tail talent talk tank tape target task
+taste tattoo taxi teach team tell ten tenant tennis tent term test text thank that theme then theory there
+they thing this thought three thrive throw thumb thunder ticket tide tiger tilt timber time tiny tip tired
+tissue title toast tobacco today toddler toe together toilet token tomato tomorrow tone tongue tonight tool
+tooth top topic topple torch tornado tortoise toss total tourist toward tower town toy track trade traffic
+tragic train transfer trap trash travel tray treat tree trend trial tribe trick trigger trim trip trophy
+trouble truck true truly trumpet trust truth try tube tuition tumble tuna tunnel turkey turn turtle twelve
+twenty twice twin twist two type typical ugly umbrella unable unaware uncle uncover under undo unfair
+unfold unhappy uniform unique unit universe unknown unlock until unusual unveil update upgrade uphold upon
+upper upset urban urge usage use used useful useless usual utility vacant vacuum vague valid valley valve
+van vanish vapor various vast vault vehicle velvet vendor venture venue verb verify version very vessel
+veteran viable vibrant vicious victory video view village vintage violin virtual virus visa visit visual
+vital vivid vocal voice void volcano volume vote voyage wage wagon wait walk wall walnut want warfare warm
+warrior wash wasp waste water wave way wealth weapon wear weasel weather web wedding weekend weird welcome
+west wet whale what wheat wheel when where whip whisper wide width wife wild will win window wine wing wink
+winner winter wire wisdom wise wish witness wolf woman wonder wood wool word work world worry worth wrap
+wreck wrestle wrist write wrong yard year yellow you young youth zebra zero zone zoo
+""".split())
+BIP39_INDEX = {w: i for i, w in enumerate(BIP39_WORDS)}
 
 
 if __name__ == "__main__":

@@ -2154,5 +2154,790 @@ class Fixtures(unittest.TestCase):
                 _written.clear()
 
 
+# ---------------------------------------------------------------- signing from a phrase file
+
+# Three throwaway phrases, NEVER FUNDED and never to be funded, made for these tests only by an
+# independent implementation: ergo-appkit 6.0.1 through keeper-wallet/tools/signer.jar (KeeperSigner.scala),
+# whose "genenv" wrote each phrase and whose "tree" gave the plain key script of the phrase's first
+# address (EIP-3, m/44'/429'/0'/0/0), 10 Dec 2026. They are test vectors, not wallets.
+THROWAWAY = [
+    ("same employ nuclear pool hip hammer perfect argue buffalo erode chimney throw exercise mango young",
+     "0008cd02a6beaef1f696bf0d6c621673a3fd43b43c11613526afe631c1c27f2b5e4b56f3"),
+    ("goddess culture essay patrol guide hero tiger bike account couple this inspire dismiss impact such",
+     "0008cd026066e956e894a5980714ab517377c6a404133f2b573efc2c8fb2c223cac00c76"),
+    ("embody merry purpose loud end pride stairs marble thrive still rebel dynamic behave sail net",
+     "0008cd039598afe75d60fe5500103b4fb37f0be4fb9fadd49c5c5dc463d376346ca54833"),
+]
+
+# Four layout-B merges of the liquidity fund that settled on the public YOLO testnet on 10 Dec 2026,
+# signed by appkit (keeper-wallet/out/testnet-merge-lp-{1,2,3,50}.signed.json): id, the keeper input's
+# proof, the outputs' height and values (O0 at TESTNET_LACC, O1 at TESTNET_KEEPER, O2 the miner fee). Their
+# input boxes, spent by these merges, were read once from the home node (GET /blockchain/box/byId); per
+# input: box id, value, creation height, transaction id, output index. The accumulation inputs are at
+# TESTNET_LACC and the last input at TESTNET_KEEPER, whose address the node gave as TESTNET_KEEPER_ADDRESS.
+TESTNET_LACC = ("10140400040004000e20f83f62387702a407e4f14ccd5166472fe7151d386d2cec74df36a328983322020502040005000580"
+                "e1eb170402040205c0843d050005000e691005040004000e36100204a00b08cd0279be667ef9dcbbac55a06295ce870b07029bfc"
+                "db2dce28d959f2815b16f81798ea02d192a39a8cc7a701730073011001020402d19683030193a38cc7b2a57300000193c2b2a573"
+                "01007473027303830108cdeeac93b1a57304040004000480bb02041401000500d804d601b2a5730000d602c2a7d603d9010363d8"
+                "01d605db63087203ed91b17205730193b27205730200860273037304d604b2a4730500d1ec9593c272017202d804d605c17201d6"
+                "06b5a4d901066393c272067202d607b072067306d9010741639a8c720701c18c720702d608b1b57206d901086392c172087307ed"
+                "edededededed9272059972079591720873089c7e997208730905730a730b92b0a5730cd901094163d802d60b8c720902d60c8c72"
+                "09019593c2720b730d9a720cc1720b720c997207720593b1db6308a7730e93b1db63087201730f91a39a8cc7a7017310928cc772"
+                "010199a37311908cc7720101a3efe6c67201040e7312edededda720301720494c272047202da720301720192c17201b0a47313d9"
+                "01054163d803d6078c720502d608c27207d6098c72050195ec9372087202937208c272049a7209c172077209")
+TESTNET_KEEPER = "0008cd02c734149f6162371b42f60b23c14ab0a326c2e141473ea436580d69d58390ea9f"
+TESTNET_KEEPER_ADDRESS = "3Wx7wUtg1jb78Ad6YBQ8XN3rU3iwzsMuwhjAkaDEAW9ve6k9FECm"
+REAL_MERGES = {
+    1: {"id": "b1fc9b02f6268d50c5578b3640812eda7f21d2a3c2497ceed17d0b9aac6a3c55",
+         "proof": "4186c2a3843354cd246d8b8d2ba0dc71cf33733d6720468e509ce6665b51bc67b2adbd903f3d19e22cb5fd41cc35b2534c086a09c1257265",
+         "height": 20645, "outs": [1125000000, 1999000000, 1000000],
+         "inputs": [
+             ("9d46f46ae4a991f2753141afb520fa162f5b396cdabaaba3a85769b8625447f1", 1125000000, 107, "acc9bfadc26b9314fc83164f54d8123b5e6f3323fcfb8d9a259e21c8452708c4", 2),
+             ("487816a122d3dfab7ec83dca595be96d00a2679b7111f59c288eb39600ee29d7", 2000000000, 5993, "c74d8b601507789e291b3086e4dd5cd6cc87f35e74308e68c3a5b01bbc02ad62", 5),
+         ]},
+    2: {"id": "75564aec2b28bc8011808324003613c200e7bb089c5da0d122e5f05450c09d0c",
+         "proof": "54bcb024d7fc5cb78a7597895a0cf8db0bd7c379f72841bed4efdf0a74e4a215f7c1241c5ad86d9c0215438deef3183d762b4ceca6502f62",
+         "height": 20648, "outs": [2249500000, 1998500000, 1000000],
+         "inputs": [
+             ("f07be842a0bcfcb0caa3bae3cb31a77a39873845dd09a0a81f6ee3269e6119ee", 1125000000, 108, "7cad292957a9b9edf890be86ddd3908d6833ab8e12fa808d697afa406e71f1d5", 2),
+             ("439f359c91e7edc91f3b921bc9398e2694150e31c16f31d94e3e7d53aa91e3ac", 1125000000, 109, "50a751706e133d4260887c32258c6f6719089f5c6c354f036f3765be538ed0dc", 2),
+             ("dbdc172530e9f39c58e31829ee5216cbdc17f29170a4a296a464eb7d5c7609b7", 1999000000, 20645, "b1fc9b02f6268d50c5578b3640812eda7f21d2a3c2497ceed17d0b9aac6a3c55", 1),
+         ]},
+    3: {"id": "f3d0d08bf8bdfdd06718e56a4d9222e46f4e97e8fc17dc9dee397259c954295b",
+         "proof": "df83a64e289e6c86b4a97005c3ee2389b908f39e3335e524bcecc36ce720380eb29a20df2cfa2b312792d8b1ebe282dded5b5105b351ec8b",
+         "height": 20690, "outs": [3374000000, 1998500000, 1000000],
+         "inputs": [
+             ("17f37a8713cdfd4ddc43f017b96e5fc1901bae1f88c7a6e382523aea9742b25f", 1125000000, 419, "b21b750a8bdda72088c9daeac98817c00e1f7b864a124e6bf5de2dcef7c55684", 2),
+             ("1b6a2624bb813f717283b04834f5ebddd0cef1efbf52410a02a53182a46d5755", 1125000000, 420, "f93efbd7177de539c84f129666a61ee8ae170f7e38a8a3ffdac6f4a87ac0e67d", 2),
+             ("d868e007045f3c6c86c13e4b60626a0491a82ad3e4fcf2849c2f3dad305bf756", 1125000000, 421, "111a2ae5226fe270c45796c76f3ebe43217dba73e7668c94bdd84471b6bdc3b0", 2),
+             ("0ee0f21d3e5716d5b711d3cf87190a72864fc4f9b0b2cc89ab97a1bcf67b0c0e", 1998500000, 20671, "e39f17a9b53c69450f42e5ac1aca936b44e10a2e00b8fb3c9d29f77c690bfd69", 1),
+         ]},
+    50: {"id": "e39f17a9b53c69450f42e5ac1aca936b44e10a2e00b8fb3c9d29f77c690bfd69",
+         "proof": "0a814a9d982a73f932f46691931d78792c16b4d3a21585d195b878349e35e2540d02a01d636dfd15046177ea377f6b97c8c084b3e3bccd30",
+         "height": 20671, "outs": [56249000000, 1998500000, 1000000],
+         "inputs": [
+             ("7ab6ea12ff8721ca2b6e19f0cb49747dab0458a9d805c60006ad42f3ec2078c5", 1125000000, 119, "5f03b5a042258b515db8d54f7a2ebd690cb168790372ffb298dc8a5aca72f0db", 2),
+             ("fbf091c87dcfd09f06134754f71012b6d92fefd2640b0dcfc1e7c473298300cc", 1125000000, 120, "a8454904e424b7b4559e980d0abd13180a5fcd7988d2b70fccb60abff3e4e9a7", 2),
+             ("9706adeb9a3af8390c9dc569f1e2ac6fead1a60fec3f864f7a7c61920e309b15", 1125000000, 121, "22626970908b2715993cebecf5fb736fba5be05332ef1b6b45272613cdc5db5a", 2),
+             ("b6288c260947bf2528176457bf0919390f29df03b97affdc1dfbc42cb3eefd79", 1125000000, 122, "9ddac5b8d38a720470fc04972116b5ad1b38f0de3e70ad31ab353a310a778970", 2),
+             ("951be453fa9caf766f062022ec7eb9d7bf7473ac95701e999028ceef2c1f38e0", 1125000000, 123, "0823d943ed32a057c6881c7eb6c46293f6c4f125e11afb06980df624a6dfe7de", 2),
+             ("1580e6cf900a9bdbcbeded9d188235f7488843370ff9b0c218a7f419cdcfdbd9", 1125000000, 124, "fb803bcf79901d8ffd2e298c363ab6e365f6ab2ba6ebfea16bfe5543f6946a45", 2),
+             ("5f68454619db2147e0a19772231b0b2aeb1e66234c6a85a62cd7c7e7a2e9b920", 1125000000, 125, "fa45de9871b543aab0c9578fad78a88a5cdc7870b7c9a46ff499bacad80a92c5", 2),
+             ("99cceba1b437b2552e76a614a77dea2675173843d8b112a43206bfe8ad04e645", 1125000000, 126, "43854bc83d28051c90fe4ef88452d596fad9c772eada7df08732c4e4c868751e", 2),
+             ("8f630330861b07dc8710c5a9ce8c90eaefd2417c46fe3a47d66ee42b25aa6b66", 1125000000, 127, "d08156ca6549788d440e37cdb39818e81781c0f1321b5f0e7014a73333d8989a", 2),
+             ("d734f450e5750486e7a0b8662a72f1cefd1d21d0beef19ef57a9eb0922a4c28e", 1125000000, 128, "80ab26f68564c6f16aaf6bc55cb3da2b4d8a83b9a47c205b3fe09f639684dcdb", 2),
+             ("ccc849be212d96c4e3b5276dde5e58519410c60f744bbded0e8877ad28608586", 1125000000, 129, "d4e32b99e59a8a370bcf507f49d80f5952b06ec72d7b23368188de6688ef7126", 2),
+             ("6a33f886b40ccac010a97e7adc7c6d1983a69cabc32af89667d8f43bcf41ca0b", 1125000000, 130, "183428c4b4a16443178aff72902997ab701e443460462e89a819627d00ccd841", 2),
+             ("69ee305953fd38783eb68e9119c483810ee1a075ba6adcf6be78f625f9e15ec6", 1125000000, 131, "ccbe43c08c2bc6879ae911356f55022629ea2226f7a4e974fe24fe55c89cf313", 2),
+             ("3ef5d8803e8875e4044e6b866804bcabce5b6f2256bd70023a2c686f3d3a5714", 1125000000, 132, "4bede85d870f52b67093b030d332645e15251ae627e16c2069e481d6f067af4c", 2),
+             ("2e9bee0e0ebdadadbbfa7e9652a65f6287983c78d765eb60b4bbac35c52e155e", 1125000000, 133, "d3ac638ae41ba474cb9e5b47779ff6cdc61cb58eb92731854ec7283703349470", 2),
+             ("a51515cf0bed46aac3c452f5453b70a755ccdcba4da5f183640effd11e59bcf5", 1125000000, 134, "d0ae2257aa57b075354921a4640edf630ad23cf65e63bd01cc21b8db0fa69f43", 2),
+             ("295adce26b13ce885cbe37e278d3888f94725dc35d3b87164130a310be0ab519", 1125000000, 135, "1a4bac589fb8cf5ac1cf4b0d38293c34052aa0bdb5ab5f6b9fa6ee83ffd4c872", 2),
+             ("8e5b71c2660029e0f0f78f70ded259061a31c735938a2e6df4580f8d324a1d97", 1125000000, 136, "4b44abb9946317992f2d5bc63072996cf273bcfd664a7e4050444e224aa31518", 2),
+             ("47a1769effef767d40f5cf91e9754f8094463c19371b1e0f6af510d9ccb304bd", 1125000000, 137, "48ee959cb50a46ab10ed3877a569fcf0dfbe0593a1199f3d5e7e6e2616d439a8", 2),
+             ("e79e5dd80eda8a5cc10437ea2dc4f2be82527c3635cb68aec054d84b73ea3025", 1125000000, 138, "09ddb063e6c181f4db9771c39e8809cd57c4411923e5ad8de36b8c131eb687e6", 2),
+             ("c4f2df3b247289a33753b32541fa483a29ddf6ad4bf3b2135ed4c415bf0e0dc7", 1125000000, 139, "9e55798a85760144a77695b8d08f89c51ec9617ff247cbc13fd771cd227f447a", 2),
+             ("ab27e3c31c27fa359de9d6542fa4fc631a64b6c06d750e2cf12de5068fad5186", 1125000000, 140, "c56502aefd96fe8aa9774290d8fad0c95af3c53a61513861c9047546eb5e5a05", 2),
+             ("e49a69b900c9f21679fafe3a9249c4e05d3206ef2b39fc21eec206a0e7971fdb", 1125000000, 141, "f5843b7045dfb14b44fd2d609147bae12e06558cf348bcec0ec3d2c0458f6307", 2),
+             ("ba2d45762d3214a42aebe7341cebf1550cd9be794c82444eca1abf61272c2dc2", 1125000000, 142, "e0ed19b0dff8334e0446c25413e50a428792e44edd16af77c9d1ea68aba2647d", 2),
+             ("3ad4e14395a10c110ebe0973118d8decf204ad17671082c7183e86810bb87a8d", 1125000000, 143, "669ee41100c2e461bc4f824050e88a19acefbcad3170b86547cc9f7a4fa81454", 2),
+             ("fd72a988299afee6ec3d94a38711291eb622cfcf22057b8ce92e33889283cf79", 1125000000, 144, "0b55a267a29782b03fd3bec4c3ff6be562b693375a8309d78cccd7aebe8db925", 2),
+             ("d7f83ece672656352cb6ffbaf3613be0b5fdbbd6a911240e67ed3bed92f5b4e0", 1125000000, 145, "409caf519b3f94fac0c3c4049929c060d3642a89565be8a5c9e0cbb3fd3cb704", 2),
+             ("25c844a182b27d4b067725a8d4f4b774f72696b967ae9ed417fd7364ada3f15f", 1125000000, 146, "ecf5ce0d7e224b1cd4eabdb247b2e9c3fdcdd3f6e1b68449793b2f06c0fb72d4", 2),
+             ("cc53cf37ab24f1c3d7f3638c33683977bccaddf4fd318136d8621d5c442ed82c", 1125000000, 147, "17b745c67ba771f0f3c3d98c8fb3e6b33ee9df338cd8c705b2a9f0ce5dbab4fa", 2),
+             ("350a1e59dae0fd07e213f14f7266780241b23327b24e36cb53955d19fea4401c", 1125000000, 148, "3ba95c3a06df280b3430a3ecd81849b21b7d041757916b8c6698979d154f757b", 2),
+             ("7ba2a4fe187dd940f2fd886c152f1e2ca65ebaa14e2d35037ec6fc6eefdb03c0", 1125000000, 149, "c6a3ae3e484869ccd1740dbd3bd359f7f06c2e6ce03bbe852867ed6107a635c4", 2),
+             ("233d75d42c96c6e65b84a4ae8ccad8f2e97b731ff3d3d4ff067880d12d432f25", 1125000000, 150, "9c09facf14bfc3c535b068dc7c333733dd308933028e101d3fefe5ba0219171a", 2),
+             ("17e013530fa02cbb240446dbee49cdb7a1b158570a09a467de0d7b7cac063116", 1125000000, 151, "91af81f5572a160734ea5e8d1b991727fd8c9af2dcca0ff0620f117a76ec3892", 2),
+             ("3240c77ecc170741c0a43e94922080c423c8376e49f61d848a70db63211534d5", 1125000000, 152, "bcaa287f813206d6ac0ca93892e778b653d199ee568c80940acb52e907201f30", 2),
+             ("27a046a95691d929b3df6eb6c95aec13c6408892f6da81d606c70d10ce2d4c2d", 1125000000, 153, "e69f0e0dc40877c60609c82a71842bc590b823291d3e026d614a6f454dc454e1", 2),
+             ("52df84595a9326f9d2c213aa9346d4e8f0d4abd3dd3e30c5eac39db346a115ad", 1125000000, 154, "3d111f0756f20000df266fbd55382ed77fe7b90305663d79110b02379ce27e31", 2),
+             ("6aeced722156aa4c1c2dbe085c424bdd3fcf4d44578a8b4f475fcbb70cae11cf", 1125000000, 155, "d53e5fd61fa4f207075249a4bf5ffbeee8d95c7015fa1f5cfa12d15c6eb423c0", 2),
+             ("25bb5aab9ebc7c777b5abf3050c7a8341ed86bc1b237ff09b0737f864f134f75", 1125000000, 156, "65e3ec4780ed710734c781eab87c29a6318e07528c9dd966f22c576551f78f37", 2),
+             ("d7918cf650ba2d801c69eb2c302a3927833f1cc8fbdc88952463d48a6ed46aaf", 1125000000, 157, "197d03e82859eea0fe3a8131d7bb57c598489fa080413f848cbe57c6a541d1ee", 2),
+             ("9bd0be2967fa364c988d1e3f578fe8f2d099ba15f034a908c0389749a29c6b03", 1125000000, 158, "e813789c96780235a256b1df6b1d8a6326d35b1622ba44a865b0be0171b6bffc", 2),
+             ("a6e8ef50f8f5c861fc1c219aeb305c264aeb82893404ab24186c47512147965e", 1125000000, 159, "6e3571c1e1a58b7d54f7009b6fec6c3fe6d040f8912a963a2e05a9a8e3bdb43a", 2),
+             ("f753d9f4c961b3a8595c97e31f522424e02526a8703bc81fda639cafc5316b12", 1125000000, 160, "900be99a2a42999841bfdc98c86bf30071d6df6f0151db08373f948b51aab23b", 2),
+             ("c90bc97b594d44e0f434d12ef5dada633826774286f51b3f5b4055e052fca5a7", 1125000000, 161, "7d1d055881034994efd722c2f43730fb77786b473b7db2235ba62acc6a44901f", 2),
+             ("dadb0684d7b971c8228ae7f2838f4572a0c255194d08b2aa2a1c1c88e623adc7", 1125000000, 162, "58998f3dbecfedc5aaebce5e7cfbe8cf89ec4fafda46f92592a9f7b2e8ffb2dc", 2),
+             ("5348b876f5f480f0c50d45302c7de8e35a9cb40294fe9f022af7a3af551470dd", 1125000000, 163, "c6f3cc0a6e9d883f7aa2ecfc373e2a777048ada19af97edce63140cf09bef195", 2),
+             ("c9600617656f269af30d05f4b7a84dba84f71f3cc220dc68038f50ccb8de545d", 1125000000, 164, "e8d31ab0a9a313d5a4a964e96128ba4ade67421eaa1d577c8d9fbdf636f97601", 2),
+             ("c5688b62d2a779a968e29cff7d35aa1ba0b9419388fa5b06f84e90733056e062", 1125000000, 165, "f8f9b2470e825e1245ac8cb8357a8eb6722cd71e89154def8b7b20223b0f8a18", 2),
+             ("bcf79d1a71699621bf4b9c88175a7bd89c8eb03533357f6d0c52e85cd0ffa003", 1125000000, 166, "cb6375ba4285a2f4bc7fb37b1fd955ffb7f341bdcd42a7bb4cd0658945a876fb", 2),
+             ("e855ee19485a231f07070883f0d195570cf74f3d72bcef382aaaa11594edfe30", 1125000000, 167, "7fe9aa58f9142097bb56ae3a6ce2f96728e360cbfa3f1ffe5ffba4a198cf77c0", 2),
+             ("0d29b804f622130f8724c7f217f879e7f4cda1aad05807191ef0f4087b045338", 1125000000, 168, "dc1b5bb04511fdb2368d11c58799ecca4e547dccd004ae271604d17045377f99", 2),
+             ("ee3041396454c953bdb1bbea06223b3a14226830429b030298127c415888a16d", 1998500000, 20667, "5ac24be6fa4dfab7e0920592d912a74b05771923cc76aae6aa30ae8573993785", 1),
+         ]},
+}
+
+# Reference vectors read from sigma-rust 0.28 on disk (~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/):
+# ergo-lib-0.28.0/src/wallet/mnemonic.rs (to_seed), mnemonic_generator.rs (the Trezor vectors, passphrase
+# "TREZOR"), ext_secret_key.rs (BIP32 vectors 1 and 2, the Ergo node vector, the Ergo issue 1627 vector and
+# the appkit vector).
+SEED_VECTORS = [   # mnemonic.rs: phrases of no BIP39 length, so to_seed alone
+    ("change me do not use me change me do not use me", "",
+     "c5b2537b52b27b903b34c423783ced17c489e4385ec6d49d6a19a7f892ecd3917db36675de36bcbe3b8dbc6f803877f4155bdf83482ca5f0fc4282a61ac842a3"),
+    ("change me do not use me change me do not use me", "password123",
+     "dfe3088b88e2eb8588482e8c56d9cde497c4e1f63fd29b480cbb0ed0227331d51301cfc2d461acce642868ecb618a37b4fd75d48dc6189674c55fbafd807d69c"),
+]
+TREZOR_VECTORS = [   # mnemonic_generator.rs test_trezor_vectors: (entropy, phrase, seed with passphrase "TREZOR")
+    ("00000000000000000000000000000000",
+     "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+     "c55257c360c07c72029aebc1b53c05ed0362ada38ead3e3e9efa3708e53495531f09a6987599d18264c1e1c92f2cf141630c7a3c4ab7c81b2f001698e7463b04"),
+    ("ffffffffffffffffffffffffffffffff",
+     "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong",
+     "ac27495480225222079d7be181583751e86f571027b0497b5b5d11218e0a8a13332572917f0f8e5a589620c6f15b11c61dee327651a14c34e18231052e48c069"),
+    ("808080808080808080808080808080808080808080808080",
+     "letter advice cage absurd amount doctor acoustic avoid letter advice cage absurd amount doctor acoustic avoid letter always",
+     "107d7c02a5aa6f38c58083ff74f04c607c2d2c0ecc55501dadd72d025b751bc27fe913ffb796f841c49b1d33b610cf0e91d3aa239027f5e99fe4ce9e5088cd65"),
+    ("0000000000000000000000000000000000000000000000000000000000000000",
+     "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon "
+     "abandon abandon abandon abandon abandon abandon abandon abandon abandon art",
+     "bda85446c68413707090a52022edd26a1c9462295029f2e60cd7c4f2bbd3097170af7a4d73245cafa9c3cca8d561a7c3de6f5d4a10be8ed2a5e608d68f92fcc8"),
+    ("68a79eaca2324873eacc50cb9c6eca8cc68ea5d936f98787c60c7ebc74e6ce7c",
+     "hamster diagram private dutch cause delay private meat slide toddler razor book happy fancy gospel tennis maple "
+     "dilemma loan word shrug inflict delay length",
+     "64c87cde7e12ecf6704ab95bb1408bef047c22db4cc7491c4271d170a1b213d20b385bc1588d9c7b38f1b39d415665b8a9030c9ec653d75e65f847d8fc1fc440"),
+]
+BIP32_VECTORS = [   # ext_secret_key.rs bip32_test_vector1 and 2: master key, chain code, then (index, hardened, key)
+    ("e8f32e723decf4051aefac8e2c93c9c5b214313817cdb01a1494b917c8436b35",
+     "873dff81c02f525623fd1fe5167eac3a55a049de3d314bb42ee227ffed37d508",
+     [(0, True, "edb2e14f9ee77d26dd93b4ecede8d16ed408ce149b6cd80b0715a2d911a0afea"),
+      (1, False, "3c6cb8d0f6a264c91ea8b5030fadaa8e538b020f0a387421a12de9319dc93368"),
+      (2, True, "cbce0d719ecf7431d88e6a89fa1483e02e35092af60c042b1df2ff59fa424dca"),
+      (2, False, "0f479245fb19a38a1954c5c7c0ebab2f9bdfd96a17563ef28a6a4b1a2a764ef4"),
+      (1000000000, False, "471b76e389e528d6de6d816857e012c5455051cad6660850e58372a6c3e6e7c8")]),
+    ("4b03d6fc340455b363f51020ad3ecca4f0850280cf436c70c727923f6db46c3e",
+     "60499f801b896d83179a4374aeb7822aaeaceaa0db1f85ee3e904c4defbd9689",
+     [(0, False, "abe74a98f6c7eabee0428f53798f0ab8aa1bd37873999041703c742f15ac7e1e"),
+      (2147483647, True, "877c779ad9687164e9c2f4f0f4ff0340814392330693ce95a58fe18fd52e6e93"),
+      (1, False, "704addf544a06e5ee4bea37098463c23613da32020d604506da8c0518e1da4b7"),
+      (2147483646, True, "f1c7c871a54a804afe328b4c83a1c33b8e5ff48f5087273f04efa83b247d6a2d"),
+      (2, False, "bb7d39bdb83ecf58f2fd82b6d918341cbef428661ef01ab97c28a4842125ac23")]),
+]
+
+
+def real_tx(n):
+    """Real merge n as signed: inputs with their proofs, outputs."""
+    m = REAL_MERGES[n]
+    last = len(m["inputs"]) - 1
+    return {"inputs": [{"boxId": i[0], "spendingProof": {"proofBytes": m["proof"] if k == last else "", "extension": {}}}
+                       for k, i in enumerate(m["inputs"])],
+            "dataInputs": [],
+            "outputs": [kp.out_box(v, t, m["height"]) for v, t in zip(m["outs"], (TESTNET_LACC, TESTNET_KEEPER,
+                                                                                    kp.MINER_FEE_TREE))]}
+
+
+def real_boxes(n):
+    """Real merge n's input boxes, as the node gave them."""
+    m = REAL_MERGES[n]
+    last = len(m["inputs"]) - 1
+    return [{"boxId": b, "value": v, "ergoTree": TESTNET_KEEPER if k == last else TESTNET_LACC, "creationHeight": ch,
+             "assets": [], "additionalRegisters": {}, "transactionId": t, "index": ix}
+            for k, (b, v, ch, t, ix) in enumerate(m["inputs"])]
+
+
+def tpub(k):
+    return bytes.fromhex(THROWAWAY[k][1][6:])
+
+
+def taddr(k, prefix=0x11):
+    """Throwaway k's address with the testnet prefix (network 16 + type 1)."""
+    return kp.p2pk_address(prefix, tpub(k))
+
+
+def tsecret(k, password=""):
+    return kp.eip3_secret(kp.bip39_seed(THROWAWAY[k][0], password))
+
+
+def env_file(text, mode=0o600, name="keeper.env"):
+    d = tempfile.mkdtemp(dir=_STATE_ROOT)
+    p = os.path.join(d, name)
+    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.chmod(p, mode)
+    return p
+
+
+def env_of(k, mode=0o600, **extra):
+    """A phrase file holding throwaway k, with any extra KEY=value lines."""
+    return env_file("\n".join([f'KEEPER_MNEMONIC="{THROWAWAY[k][0]}"'] + [f"{x}={v}" for x, v in extra.items()]) + "\n",
+                    mode)
+
+
+def leaks(text, phrase):
+    """True when the text holds the phrase or any three of its words in a row."""
+    w = phrase.split()
+    return phrase in text or any(" ".join(w[i:i + 3]) in text for i in range(len(w) - 2))
+
+
+class PhraseCrypto(unittest.TestCase):
+    """Derivation, serialisation, proofs: against the reference's own vectors, an independent
+    wallet (appkit) and real signed merges from the testnet. No node."""
+
+    def test_word_list_is_the_reference_copy(self):
+        self.assertEqual(len(kp.BIP39_WORDS), 2048)
+        self.assertEqual(len(set(kp.BIP39_WORDS)), 2048)
+        # sha256 of ergo-lib-0.28.0/src/wallet/wordlist/english.txt, one word per line
+        self.assertEqual(hashlib.sha256(("\n".join(kp.BIP39_WORDS) + "\n").encode()).hexdigest(),
+                         "2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda")
+        self.assertEqual(kp.BIP39_INDEX["abandon"], 0)
+        self.assertEqual(kp.BIP39_INDEX["zoo"], 2047)
+
+    def test_seed_and_checksum_against_the_reference_vectors(self):
+        for phrase, pw, seed in SEED_VECTORS:
+            self.assertEqual(kp.bip39_seed(phrase, pw).hex(), seed)
+        for entropy, phrase, seed in TREZOR_VECTORS:
+            kp.check_phrase(phrase, "F")                                  # a valid word list and checksum
+            self.assertEqual(kp.bip39_seed(phrase, "TREZOR").hex(), seed)
+            # the entropy is what the words carry, ahead of the checksum bits
+            bits = 0
+            for w in phrase.split():
+                bits = bits << 11 | kp.BIP39_INDEX[w]
+            cs = len(phrase.split()) * 11 // 33
+            self.assertEqual((bits >> cs).to_bytes(cs * 4, "big").hex(), entropy)
+        # one word changed in a vector: the checksum fails
+        words = TREZOR_VECTORS[0][1].split()
+        with self.assertRaisesRegex(kp.Fail, "fails the BIP39 checksum"):
+            kp.check_phrase(" ".join(words[:-1] + ["abandon"]), "F")
+
+    def test_bip32_against_the_reference_vectors(self):
+        for key, chain, steps in BIP32_VECTORS:
+            k, c = int(key, 16), bytes.fromhex(chain)
+            for index, hardened, want in steps:
+                k, c = kp.bip32_child(k, c, index, hardened)
+                self.assertEqual(k.to_bytes(32, "big").hex(), want, (index, hardened))
+        # ext_secret_key.rs ergo_node_key_tree_derivation_from_seed: keys as base58 of their 32 bytes
+        k, c = kp.bip32_master(kp.bip39_seed("edge talent poet tortoise trumpet dose", ""))
+        self.assertEqual(kp.b58encode(k.to_bytes(32, "big")), "4rEDKLd17LX4xNR8ss4ithdqFRc3iFnTiTtQbanWJbCT")
+        for index, hardened, want in ((1, False, "CLdMMHxNtiPzDnWrVuZQr22VyUx8deUG7vMqMNW7as7M"),
+                                      (2, False, "9icjp3TuTpRaTn6JK6AHw2nVJQaUnwmkXVdBdQSS98xD"),
+                                      (2, True, "DWMp3L9JZiywxSb5gSjc5dYxPwEZ6KkmasNiHD6VRcpJ")):
+            k, c = kp.bip32_child(k, c, index, hardened)
+            self.assertEqual(kp.b58encode(k.to_bytes(32, "big")), want)
+
+    def test_first_address_is_the_corrected_derivation(self):
+        # ext_secret_key.rs ergo_wallet_incorrect_bip32_derivation: the old ergo-wallet (issue 1627) gave
+        # 9ewv8sxJ1jfr6j3WUSbGPMTVx3TZgcJKdnjKCbJWhiJp5U62uhP for this phrase; the corrected derivation, which
+        # sigma-rust and today's wallets use, gives 9eYMpbGg... (mainnet prefix: network 0 + type 1)
+        phrase = "race relax argue hair sorry riot there spirit ready fetch food hedgehog hybrid mobile pretty"
+        kp.check_phrase(phrase, "F")
+        pub = kp.ec_bytes(kp.ec_mul(kp.eip3_secret(kp.bip39_seed(phrase, ""))))
+        self.assertEqual(kp.p2pk_address(0x01, pub), "9eYMpbGgBf42bCcnB2nG3wQdqPzpCCw5eB1YaWUUen9uCaW3wwm")
+        self.assertNotEqual(kp.address_key("9ewv8sxJ1jfr6j3WUSbGPMTVx3TZgcJKdnjKCbJWhiJp5U62uhP")[1], pub)
+        # ext_secret_key.rs appkit_test_vector: addresses 0 and 1 of one phrase
+        phrase = "slow silly start wash bundle suffer bulb ancient height spin express remind today effort helmet"
+        seed = kp.bip39_seed(phrase, "")
+        self.assertEqual(kp.p2pk_address(0x01, kp.ec_bytes(kp.ec_mul(kp.eip3_secret(seed)))),
+                         "9eatpGQdYNjTi5ZZLK7Bo7C3ms6oECPnxbQTRn6sDcBNLMYSCa8")
+        k, c = kp.bip32_master(seed)
+        for index, hardened in kp.EIP3_PATH[:-1] + ((1, False),):
+            k, c = kp.bip32_child(k, c, index, hardened)
+        self.assertEqual(kp.p2pk_address(0x01, kp.ec_bytes(kp.ec_mul(k))), "9iBhwkjzUAVBkdxWvKmk7ab7nFgZRFbGpXA9gP6TAoakFnLNomk")
+        self.assertEqual(kp.EIP3_PATH, ((44, True), (429, True), (0, True), (0, False), (0, False)))
+
+    def test_derivation_matches_an_independent_wallet(self):
+        self.assertEqual(len({p for p, _ in THROWAWAY}), 3)
+        for phrase, tree in THROWAWAY:
+            kp.check_phrase(phrase, "F")
+            self.assertEqual(kp.p2pk_tree(kp.ec_bytes(kp.ec_mul(kp.eip3_secret(kp.bip39_seed(phrase, ""))))), tree)
+
+    def test_addresses_on_real_chain_data(self):
+        pub = bytes.fromhex(TESTNET_KEEPER[6:])
+        self.assertEqual(kp.address_key(TESTNET_KEEPER_ADDRESS), (0x11, pub))   # testnet: network 16 + type 1
+        self.assertEqual(kp.p2pk_address(0x11, pub), TESTNET_KEEPER_ADDRESS)
+        broken = TESTNET_KEEPER_ADDRESS[:-1] + ("a" if TESTNET_KEEPER_ADDRESS[-1] != "a" else "b")
+        self.assertIsNone(kp.address_key(broken))                                # checksum
+        self.assertIsNone(kp.address_key(kp.p2pk_address(0x13, pub)))           # type 3 (P2S): not a plain key
+        self.assertIsNone(kp.address_key(TESTNET_KEEPER_ADDRESS + "1"))
+        self.assertIsNone(kp.address_key("0OIl"))                               # not base58
+        self.assertIsNone(kp.address_key(None))
+        self.assertIsNone(kp.ec_point(b"\x02" + b"\xff" * 32))                  # x above the field prime
+        self.assertIsNone(kp.ec_point(bytes(33)))                               # the point at infinity is no key
+        self.assertEqual(kp.ec_point(bytes.fromhex(KEEPER[6:])), kp.SECP_G)    # k = 1
+        self.assertEqual(kp.ec_bytes(kp.ec_mul(1)).hex(), KEEPER[6:])
+
+    def test_serialiser_gives_the_ids_of_real_merges(self):
+        for n, m in REAL_MERGES.items():
+            tx = real_tx(n)
+            self.assertEqual(kp.b2b(kp.tx_bytes_to_sign(tx)).hex(), m["id"], n)
+            # the same transaction as the tool builds it (inputs with only an extension) has the same bytes
+            built = dict(tx, inputs=[{"boxId": i["boxId"], "extension": {}} for i in tx["inputs"]])
+            self.assertEqual(kp.tx_bytes_to_sign(built), kp.tx_bytes_to_sign(tx))
+        # what this tool never builds is refused, not serialised wrongly
+        tx = real_tx(3)
+        for bad in (lambda t: t["inputs"][0]["spendingProof"].update(extension={"1": "0402"}),
+                    lambda t: t["outputs"][0].update(assets=[{"tokenId": "55" * 32, "amount": 1}]),
+                    lambda t: t["outputs"][1].update(additionalRegisters={"R4": "0e0100"}),
+                    lambda t: t["outputs"][2].update(value=0)):
+            t = copy.deepcopy(tx)
+            bad(t)
+            with self.assertRaises(kp.Fail):
+                kp.tx_bytes_to_sign(t)
+
+    def test_real_inputs_pass_the_tool_s_own_checks(self):
+        for n, m in REAL_MERGES.items():
+            boxes, tx = real_boxes(n), real_tx(n)
+            for b in boxes:
+                kp.check_raw(b, raw_of(b).hex())        # the box as the node holds it hashes to its id
+            built = dict(tx, inputs=[{"boxId": i["boxId"], "extension": {}} for i in tx["inputs"]])
+            fig = kp.audit(built, boxes, TESTNET_LACC)
+            self.assertEqual((fig["boxes"], fig["fee"], fig["keeper_id"]), (len(boxes) - 1, MIN_FEE, boxes[-1]["boxId"]))
+            kp.same_transaction(built, tx)
+
+    def test_verifier_accepts_appkit_proofs_and_rejects_changes(self):
+        pub = bytes.fromhex(TESTNET_KEEPER[6:])
+        for n, m in REAL_MERGES.items():
+            msg = kp.tx_bytes_to_sign(real_tx(n))
+            self.assertTrue(kp.schnorr_verify(pub, msg, bytes.fromhex(m["proof"])), n)
+        msg, proof = kp.tx_bytes_to_sign(real_tx(3)), bytes.fromhex(REAL_MERGES[3]["proof"])
+        self.assertEqual(len(proof), kp.P2PK_PROOF_BYTES)
+        for pos in range(len(proof)):                  # one bit flipped anywhere in the proof
+            bad = proof[:pos] + bytes([proof[pos] ^ 1]) + proof[pos + 1:]
+            self.assertFalse(kp.schnorr_verify(pub, msg, bad), pos)
+        for pos in (0, 1, 33, len(msg) // 2, len(msg) - 1):    # one bit flipped in the message
+            bad = msg[:pos] + bytes([msg[pos] ^ 0x80]) + msg[pos + 1:]
+            self.assertFalse(kp.schnorr_verify(pub, bad, proof), pos)
+        self.assertFalse(kp.schnorr_verify(pub, msg + b"\x00", proof))
+        self.assertFalse(kp.schnorr_verify(tpub(0), msg, proof))                 # another key
+        self.assertFalse(kp.schnorr_verify(pub, msg, proof[:-1]))
+        self.assertFalse(kp.schnorr_verify(pub, msg, proof + b"\x00"))
+        self.assertFalse(kp.schnorr_verify(pub, msg, b""))
+        self.assertFalse(kp.schnorr_verify(pub, msg, proof[:24] + kp.SECP_N.to_bytes(32, "big")))   # z not below n
+        self.assertFalse(kp.schnorr_verify(bytes(33), msg, proof))
+        # another merge's message: rejected
+        self.assertFalse(kp.schnorr_verify(pub, kp.tx_bytes_to_sign(real_tx(2)), proof))
+
+    def test_sign_and_verify(self):
+        w, pub = tsecret(0), tpub(0)
+        self.assertEqual(kp.ec_bytes(kp.ec_mul(w)), pub)
+        msg = kp.tx_bytes_to_sign(real_tx(3))
+        p1, p2 = kp.schnorr_sign(w, pub, msg), kp.schnorr_sign(w, pub, msg)
+        self.assertEqual((len(p1), len(p2)), (56, 56))
+        self.assertNotEqual(p1, p2)                    # a fresh nonce each time
+        self.assertNotEqual(p1[:24], p2[:24])
+        for p in (p1, p2):
+            self.assertTrue(kp.schnorr_verify(pub, msg, p))
+            self.assertFalse(kp.schnorr_verify(tpub(1), msg, p))                 # the wrong key
+            self.assertFalse(kp.schnorr_verify(bytes.fromhex(TESTNET_KEEPER[6:]), msg, p))
+            self.assertFalse(kp.schnorr_verify(pub, msg[:-1] + bytes([msg[-1] ^ 1]), p))
+        with self.assertRaisesRegex(kp.Fail, "does not belong to the public key"):
+            kp.schnorr_sign(tsecret(1), pub, msg)
+        # the signature the verifier accepts is the one for this message only
+        self.assertFalse(kp.schnorr_verify(pub, kp.tx_bytes_to_sign(real_tx(1)), p1))
+
+    def test_the_nonce_comes_from_the_operating_system(self):
+        w, pub, msg = tsecret(0), tpub(0), b"message"
+        asked = []
+
+        def fixed(n):
+            asked.append(n)
+            return b"\x07" * n
+        saved = kp.secrets.token_bytes
+        self.addCleanup(setattr, kp.secrets, "token_bytes", saved)
+        kp.secrets.token_bytes = fixed
+        # with the operating system's randomness held still, the proof does not change: nothing else
+        # (no clock, no counter) goes into the nonce
+        p1, p2 = kp.schnorr_sign(w, pub, msg), kp.schnorr_sign(w, pub, msg)
+        self.assertEqual(p1, p2)
+        self.assertEqual(asked, [64, 64])
+        self.assertTrue(kp.schnorr_verify(pub, msg, p1))
+        # the key and the message are mixed in: the same randomness gives another nonce for another message
+        self.assertNotEqual(kp.schnorr_sign(w, pub, b"other")[:24], p1[:24])
+        kp.secrets.token_bytes = saved
+        self.assertNotEqual(kp.schnorr_sign(w, pub, msg), p1)
+
+
+class PhraseFile(unittest.TestCase):
+    """The phrase file: its format and every refusal, each before any node call."""
+
+    def test_quotes_comments_and_unknown_keys(self):
+        phrase = THROWAWAY[0][0]
+        for body in (f'KEEPER_MNEMONIC="{phrase}"\n', f"KEEPER_MNEMONIC='{phrase}'\n", f"KEEPER_MNEMONIC={phrase}\n",
+                     f"# the keeper's throwaway\n\n  KEEPER_MNEMONIC = {phrase}  \nOTHER=1\n# KEEPER_MNEMONIC=nope\n",
+                     f'NODE_URL="http://127.0.0.1:9"\nKEEPER_MNEMONIC="{phrase}"\nKEEPER_EXPECTED_ADDRESS=""\nno equals sign\n'):
+            pub, expected = kp.phrase_public(env_file(body))
+            self.assertEqual((pub, expected), (tpub(0), None), body[:20])
+
+    def test_expected_address(self):
+        a = taddr(0)
+        for v in (a, f'"{a}"', f"'{a}'"):
+            self.assertEqual(kp.phrase_public(env_of(0, KEEPER_EXPECTED_ADDRESS=v)), (tpub(0), a))
+        self.assertEqual(kp.phrase_public(env_of(0, KEEPER_EXPECTED_ADDRESS=taddr(0, 0x01)))[0], tpub(0))  # the key is compared
+        path = env_of(0, KEEPER_EXPECTED_ADDRESS=taddr(1))
+        with self.assertRaises(kp.Fail) as cm:
+            kp.phrase_public(path)
+        self.assertEqual(str(cm.exception), f"the phrase in {path} gives the address {a}, not KEEPER_EXPECTED_ADDRESS "
+                                            f"{taddr(1)}; nothing built")
+        for bad in (a[:-1] + ("a" if a[-1] != "a" else "b"), "3W", TESTNET_KEEPER_ADDRESS + "x", kp.p2pk_address(0x13, tpub(0))):
+            with self.assertRaisesRegex(kp.Fail, "is not a valid plain key \\(P2PK\\) address; nothing built"):
+                kp.phrase_public(env_of(0, KEEPER_EXPECTED_ADDRESS=bad))
+
+    def test_passphrase(self):
+        pub, _ = kp.phrase_public(env_of(0, KEEPER_MNEMONIC_PASSWORD='"TREZOR"'))
+        self.assertNotEqual(pub, tpub(0))
+        self.assertEqual(pub, kp.ec_bytes(kp.ec_mul(tsecret(0, "TREZOR"))))
+        self.assertEqual(kp.phrase_public(env_of(0, KEEPER_MNEMONIC_PASSWORD=""))[0], tpub(0))
+
+    def refused(self, path, pattern):
+        """The file is refused with this message, by phrase_public and by main before any node call."""
+        with self.assertRaisesRegex(kp.Fail, pattern):
+            kp.phrase_public(path)
+        n = MockNode([])
+        code, out, err = main_with(n, ["lp", "--own-box", "--phrase-file", path])
+        self.assertEqual(code, 1, err)
+        self.assertRegex(err, pattern)
+        self.assertEqual(n.calls, [], "refused before any node call")
+        for phrase, _ in THROWAWAY:
+            self.assertFalse(leaks(err + out, phrase), "a refusal shows the phrase")
+        return err
+
+    def test_refusals(self):
+        phrase = THROWAWAY[0][0]
+        words = phrase.split()
+        d = tempfile.mkdtemp(dir=_STATE_ROOT)
+        self.refused(os.path.join(d, "none.env"), "does not exist")
+        target = env_of(0)
+        link = os.path.join(d, "link.env")
+        os.symlink(target, link)
+        self.refused(link, "is a symbolic link; refusing to read through it")
+        for mode in (0o640, 0o604, 0o620, 0o602, 0o610, 0o601, 0o644, 0o660):
+            err = self.refused(env_of(0, mode=mode), f"is open to group or others \\(mode {mode:o}\\); it must be "
+                                                     "owner-only: chmod 600")
+            self.assertNotIn("KEEPER_MNEMONIC=", err)
+        self.refused(d, "is not a regular file")
+        self.refused(env_file("KEEPER_EXPECTED_ADDRESS=x\n"), "has no KEEPER_MNEMONIC line, or it is empty")
+        self.refused(env_file('KEEPER_MNEMONIC=""\n'), "has no KEEPER_MNEMONIC line, or it is empty")
+        self.refused(env_file(f"KEEPER_MNEMONIC={phrase}\nKEEPER_MNEMONIC={phrase}\n"), "sets KEEPER_MNEMONIC more than once")
+        for n in (11, 13, 25):
+            self.refused(env_file(f"KEEPER_MNEMONIC={' '.join((words * 3)[:n])}\n"), f"has {n} words; 12, 15, 18, 21 or 24")
+        self.refused(env_file(f"KEEPER_MNEMONIC={phrase.upper()}\n"), "lowercase words one space apart")
+        self.refused(env_file(f"KEEPER_MNEMONIC={'  '.join(words)}\n"), "lowercase words one space apart")
+        self.refused(env_file(f"KEEPER_MNEMONIC={phrase} # mine\n"), f"has {len(words) + 2} words")
+        self.assertNotIn("yolo", kp.BIP39_INDEX)
+        self.refused(env_file("KEEPER_MNEMONIC=" + " ".join(words[:4] + ["yolo"] + words[5:]) + "\n"),
+                     "word 5 of the phrase in .* is not in the BIP39 English word list")
+        swap = next(" ".join(words[:-1] + [w]) for w in kp.BIP39_WORDS if w != words[-1] and not self.valid(words[:-1] + [w]))
+        self.refused(env_file(f"KEEPER_MNEMONIC={swap}\n"), "fails the BIP39 checksum")
+        p = env_file("x")
+        with open(p, "wb") as f:
+            f.write(b"KEEPER_MNEMONIC=\xff\n")
+        self.refused(p, "is not UTF-8 text")
+        self.refused(env_file("#" * (kp.PHRASE_FILE_MAX + 1)), "is larger than 65,536 bytes")
+
+    def valid(self, words):
+        try:
+            kp.check_phrase(" ".join(words), "F")
+            return True
+        except kp.Fail:
+            return False
+
+    def test_mode_is_checked_before_the_content(self):
+        p = env_file("not a phrase file at all\n", mode=0o644)
+        self.refused(p, "owner-only")
+
+    def test_a_file_of_another_user_is_refused(self):
+        p = env_of(0)
+        saved = kp.os.geteuid
+        self.addCleanup(setattr, kp.os, "geteuid", saved)
+        kp.os.geteuid = lambda: saved() + 1
+        with self.assertRaisesRegex(kp.Fail, "is owned by another user"):
+            kp.phrase_public(p)
+
+
+class PhraseNode(MockNode):
+    """MockNode for the phrase path. Like a real node, /transactions/check and /transactions answer the
+    id of the transaction posted, and refuse a plain key input whose proof does not verify. Any wallet
+    endpoint fails the test."""
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.check_id = None              # an id /transactions/check answers instead of the real one
+
+    def call(self, path, data=None):
+        if path.startswith("/wallet"):
+            raise AssertionError("a node wallet endpoint was called on the phrase path: " + path)
+        if path in ("/transactions/check", "/transactions") and not self.check_fails and not (
+                path == "/transactions" and self.send_fails):
+            super().call(path, data)
+            msg = kp.tx_bytes_to_sign(data)
+            for i in data["inputs"]:
+                b = self.boxes[i["boxId"]]
+                proof = i["spendingProof"]["proofBytes"]
+                if kp.is_p2pk(b["ergoTree"]) and not kp.schnorr_verify(bytes.fromhex(b["ergoTree"][6:]), msg,
+                                                                       bytes.fromhex(proof)):
+                    raise kp.Declined(f"node refused {path}: HTTP 400: Script reduced to false")
+            if path == "/transactions/check" and self.check_id:
+                return self.check_id
+            return kp.b2b(msg).hex()
+        return super().call(path, data)
+
+
+class PhrasePath(unittest.TestCase):
+    """--own-box --phrase-file against the fake node: the keeper box is chosen at the phrase's
+    address from the node's index and signed here; no node wallet endpoint, no API key."""
+
+    def setUp(self):
+        self.ta = THROWAWAY[0][1]
+        self.boxes = acc_boxes("treasury", 3)
+        self.kb = bx("PK", 2 * N, self.ta, TIP - 5)
+        self.big = bx("PB", 9 * N, self.ta, TIP - 5)
+        self.others = [bx("PS", kp.MIN_BOX - 1, self.ta, TIP - 5),                            # too small
+                       bx("PT", N, self.ta, TIP - 5, assets=[{"tokenId": "55" * 32, "amount": 1}]),
+                       bx("PR", N, self.ta, TIP - 5, regs={"R4": "0e0100"})]
+        self.wallet = [bx("W", N, KEEPER, TIP - 5)]                                         # never used here
+
+    def node(self, **k):
+        return PhraseNode(self.boxes + self.others + [self.big, self.kb], wallet=self.wallet, **k)
+
+    def test_signed_send(self):
+        node, path, sp = self.node(), env_of(0), state_path()
+        out, err = run(node, "treasury", "--reserve", "0", "--own-box", "--phrase-file", path, "--send", "--yes",
+                       "--state-file", sp)
+        self.assertIsNone(err, out)
+        self.assertEqual(node.key, "")
+        self.assertFalse([c for c in node.calls if c.startswith("/wallet")])
+        self.assertIn("MERGE (layout B, with a box of the keeper's own, signed from the phrase file)", out)
+        self.assertIn(f"the phrase file {path} gives ADDR{self.ta[:12]}; the file names no KEEPER_EXPECTED_ADDRESS, so "
+                      "this address was not checked against one", out)
+        self.assertTrue(out.startswith(f"keeper: the phrase file {path} gives"), out[:200])
+        self.assertIn("node check        after signing (the keeper box is signed from the phrase file first)", out)
+        self.assertIn(f"(box {self.kb['boxId']})", out)                       # the smallest usable box at the address
+        self.assertIn(f"--own-box-id BOXID --send --phrase-file FILE (BOXID not {self.kb['boxId']})", out)
+        sent = node.sent()
+        self.assertEqual(len(sent), 1)
+        tx = sent[0]
+        self.assertEqual([i["boxId"] for i in tx["inputs"]], [b["boxId"] for b in self.boxes + [self.kb]])
+        self.assertEqual([i["spendingProof"]["proofBytes"] for i in tx["inputs"][:-1]], ["", "", ""])
+        self.assertTrue(kp.schnorr_verify(tpub(0), kp.tx_bytes_to_sign(tx),
+                                          bytes.fromhex(tx["inputs"][-1]["spendingProof"]["proofBytes"])))
+        check_merge(self, tx, self.boxes + [self.kb], TACC, TIP, name="run-phrase-treasury-B3")
+        self.assertEqual(tx["outputs"][1], kp.out_box(2 * N, self.ta, TIP))   # change back to the phrase's address
+        txid = kp.b2b(kp.tx_bytes_to_sign(tx)).hex()
+        self.assertIn(f"sent: {txid}", out)
+        with open(sp) as f:
+            st = json.load(f)["funds"]["treasury"]
+        self.assertEqual(st["last"], {"txid": txid, "inputs": [b["boxId"] for b in self.boxes],
+                                      "keeper_box": self.kb["boxId"], "built_height": TIP, "last_height": TIP + 10})
+        # the raw bytes of every input were read and checked, as on the node-wallet path
+        self.assertEqual([c for c in node.calls if c.startswith("/utxo/byIdBinary/")],
+                         [f"/utxo/byIdBinary/{b['boxId']}" for b in self.boxes + [self.kb]])
+
+    def test_dry_run_with_an_expected_address(self):
+        node, path = self.node(), env_of(0, KEEPER_EXPECTED_ADDRESS=taddr(0))
+        out, err = run(node, "treasury", "--reserve", "0", "--own-box", "--phrase-file", path)
+        self.assertIsNone(err, out)
+        self.assertIn(f"signer            the phrase file {path} gives ADDR{self.ta[:12]}, the KEEPER_EXPECTED_ADDRESS "
+                      "it names", out)
+        self.assertNotIn("not checked", out)
+        self.assertFalse(out.startswith("keeper:"))
+        self.assertIn("dry run: nothing sent", out)
+        self.assertEqual(node.sent(), [])
+        self.assertNotIn("/transactions/check", node.calls)
+        # the same with the expected address of another phrase: refused before any node call
+        n = self.node()
+        code, out, err = main_with(n, ["treasury", "--own-box", "--phrase-file",
+                                       env_of(0, KEEPER_EXPECTED_ADDRESS=taddr(2))])
+        self.assertEqual(code, 1)
+        self.assertIn(f"gives the address {taddr(0)}, not KEEPER_EXPECTED_ADDRESS {taddr(2)}; nothing built", err)
+        self.assertEqual(n.calls, [])
+
+    def test_keeper_box_choice(self):
+        node = self.node()
+        spent = bx("PX", 3 * N, self.ta, TIP - 4)
+        node.boxes[spent["boxId"]] = spent
+        node.index.append(spent)
+        node.pool.append(pool_tx("phrase-spend", [spent], [kp.out_box(3 * N - MIN_FEE, self.ta, TIP),
+                                                           kp.out_box(MIN_FEE, kp.MINER_FEE_TREE, TIP)]))
+        ta = self.ta
+        self.assertEqual(kp.pick_keeper_box(node, 0, own_tree=ta)["boxId"], self.kb["boxId"])
+        # with the smallest box refused before, the next is spent by a pool transaction: the one after
+        self.assertEqual(kp.pick_keeper_box(node, 0, bad={self.kb["boxId"]}, own_tree=ta)["boxId"], self.big["boxId"])
+        self.assertEqual(kp.pick_keeper_box(node, 0, wanted=self.big["boxId"], own_tree=ta)["boxId"], self.big["boxId"])
+        with self.assertRaisesRegex(kp.Fail, "is not at the phrase file's address ADDR0008cd0.*; only a box of that key "
+                                             "can be signed from the phrase file"):
+            kp.pick_keeper_box(node, 0, wanted=self.wallet[0]["boxId"], own_tree=ta)
+        with self.assertRaisesRegex(kp.Fail, "not mined"):
+            kp.pick_keeper_box(node, 0, wanted=self.kb["boxId"], bad={self.kb["boxId"]}, own_tree=ta)
+        with self.assertRaisesRegex(kp.Fail, "already spent"):
+            kp.pick_keeper_box(node, 0, wanted=spent["boxId"], own_tree=ta)
+        with self.assertRaisesRegex(kp.Fail, "holds tokens"):
+            kp.pick_keeper_box(node, 0, wanted=self.others[1]["boxId"], own_tree=ta)
+        with self.assertRaisesRegex(kp.Fail, "^there is no confirmed box at the phrase file's address ADDR0008cd0.* of at "
+                                             "least 9.001 YOLO without tokens or registers that the pool does not already "
+                                             "spend \\(and that was not the keeper box of a merge that was not mined\\)$"):
+            kp.pick_keeper_box(node, 9 * N, bad={"00" * 32}, own_tree=ta)
+        self.assertFalse([c for c in node.calls if c.startswith("/wallet")])
+        # an index that answers a box of another key for the phrase's script: that box is never chosen
+        class LooseIndex(PhraseNode):
+            def call(self, path, data=None):
+                got = super().call(path, data)
+                if path.startswith("/blockchain/box/unspent/byErgoTree") and data == ta and "offset=0&" in path:
+                    got = [copy.deepcopy(self.boxes[wb["boxId"]])] + got
+                return got
+        wb = bx("PW", 5 * N, KEEPER, TIP - 5)
+        loose = LooseIndex([wb, self.big])
+        self.assertEqual(kp.pick_keeper_box(loose, 0, own_tree=ta)["boxId"], self.big["boxId"])
+        # an address with more boxes than the cap: refused, with the way out
+        saved = kp.OWN_SCAN_LIMIT
+        self.addCleanup(setattr, kp, "OWN_SCAN_LIMIT", saved)
+        kp.OWN_SCAN_LIMIT = 500
+        crowd = PhraseNode([bx(f"C{i}", N, ta, TIP - 5) for i in range(500)])
+        with self.assertRaisesRegex(kp.Fail, "more than 500 boxes at the phrase file's address .*--own-box-id BOXID"):
+            kp.pick_keeper_box(crowd, 10 * N, own_tree=ta)
+        # in a run: the named box, and a box of another key refused
+        out, err = run(node, "treasury", "--reserve", "0", "--own-box-id", self.big["boxId"], "--phrase-file", env_of(0))
+        self.assertIsNone(err, out)
+        self.assertIn("keeper box        9 YOLO", out)
+        out, err = run(node, "treasury", "--reserve", "0", "--own-box-id", self.wallet[0]["boxId"], "--phrase-file",
+                       env_of(0))
+        self.assertRegex(str(err), "is not at the phrase file's address")
+
+    def test_refused_boxes_are_marked_as_before(self):
+        path, sp = env_of(0), state_path()
+        ids = [b["boxId"] for b in self.boxes]
+        node = self.node()
+        node.send_fails = declined(REFUSAL_BOXES)
+        out, err = run(node, "treasury", "--reserve", "0", "--own-box", "--phrase-file", path, "--send", "--yes",
+                       "--state-file", sp)
+        self.assertIsInstance(err, kp.Declined)
+        self.assertEqual(str(err), f"node refused /transactions: HTTP 400: {REFUSAL_BOXES}. These boxes and the keeper "
+                                   f"box are now marked in {sp}; run again with --own-box-id BOXID naming a "
+                                   "different box of your own")
+        with open(sp) as f:
+            self.assertEqual(json.load(f)["funds"]["treasury"], {"last": None, "suspect": ids,
+                                                                 "bad_sponsors": [self.kb["boxId"]]})
+        node.send_fails = None
+        out, err = run(node, "treasury", "--reserve", "0", "--own-box-id", self.kb["boxId"], "--phrase-file", path,
+                       "--send", "--yes", "--state-file", sp)
+        self.assertRegex(str(err), "was the keeper box of a merge that was not mined within its window, or that the "
+                                   "node declined for refused boxes; ")
+        out, err = run(node, "treasury", "--reserve", "0", "--own-box", "--phrase-file", path, "--send", "--yes",
+                       "--state-file", sp)
+        self.assertIsNone(err, out)
+        self.assertEqual([i["boxId"] for i in node.sent()[-1]["inputs"]], ids + [self.big["boxId"]])
+        # a batch of marked boxes in layout A is refused, and the hint names both ways to sign
+        sp2 = state_path()
+        with open(sp2, "w") as f:
+            json.dump({"version": 1, "chain": GENESIS_ID, "funds": {
+                "treasury": {"last": None, "suspect": ids, "bad_sponsors": []}}}, f)
+        out, err = run(self.node(), "treasury", "--reserve", "0", "--send", "--yes", "--state-file", sp2)
+        self.assertIn("rerun with --own-box --api-key-file FILE or --own-box --phrase-file FILE", str(err))
+
+    def test_option_refusals(self):
+        path = env_of(0)
+        for argv, pat in ((["lp", "--own-box", "--phrase-file", path, "--api-key-file", "x"],
+                           "--api-key-file and --phrase-file are two ways to sign the keeper box; give one, not both"),
+                          (["lp", "--phrase-file", path], "--phrase-file signs a keeper box: it needs --own-box or "
+                                                          "--own-box-id"),
+                          (["lp", "--own-box"], "--own-box needs a way to sign the keeper box: --phrase-file FILE"),
+                          (["lp", "--own-box-id", "ab" * 32], "--phrase-file FILE .* or --api-key-file FILE")):
+            n = PhraseNode([])
+            code, out, err = main_with(n, argv)
+            self.assertEqual(code, 1, argv)
+            self.assertRegex(err, pat)
+            self.assertEqual(n.calls, [], "refused before any node call")
+
+    def test_raw_bytes_are_checked_on_this_path(self):
+        node = self.node()
+        node.raw_override[self.boxes[1]["boxId"]] = raw_of(dict(self.boxes[1], value=self.boxes[1]["value"] + 1)).hex()
+        out, err = run(node, "treasury", "--reserve", "0", "--own-box", "--phrase-file", env_of(0), "--send", "--yes",
+                       "--state-file", state_path())
+        self.assertRegex(str(err), f"raw bytes of box {self.boxes[1]['boxId']} do not hash to its id; nothing signed")
+        self.assertEqual(node.sent(), [])
+        self.assertNotIn("/transactions/check", node.calls)
+
+    def test_a_proof_that_fails_the_check_is_never_sent(self):
+        saved = kp.schnorr_sign
+        self.addCleanup(setattr, kp, "schnorr_sign", saved)
+        for spoil in (lambda p: p[:-1] + bytes([p[-1] ^ 1]), lambda p: p[:24] + bytes(32), lambda p: p[:-1]):
+            kp.schnorr_sign = lambda w, pub, msg, spoil=spoil: spoil(saved(w, pub, msg))
+            node = self.node()
+            out, err = run(node, "treasury", "--reserve", "0", "--own-box", "--phrase-file", env_of(0), "--send", "--yes",
+                           "--state-file", state_path())
+            self.assertEqual(str(err), "the proof made from the phrase file does not pass this tool's check; nothing sent")
+            self.assertEqual(node.sent(), [])
+            self.assertNotIn("/transactions/check", node.calls)
+
+    def test_a_phrase_file_changed_during_the_run_signs_nothing(self):
+        path = env_of(0)
+        a = args("treasury", "--reserve", "0", "--own-box", "--phrase-file", path, "--send", "--yes",
+                 "--state-file", state_path())
+        with open(path, "w") as f:                            # another phrase now, same mode
+            f.write(f'KEEPER_MNEMONIC="{THROWAWAY[1][0]}"\n')
+        node = self.node()
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(kp.Fail) as cm:
+                kp.run(node, a)
+        self.assertEqual(str(cm.exception), f"the phrase file {path} gives another key than when the run started; "
+                                            "nothing signed")
+        self.assertEqual(node.sent(), [])
+        # loosened to group-readable in between: refused the same way, at the second read
+        with open(path, "w") as f:
+            f.write(f'KEEPER_MNEMONIC="{THROWAWAY[0][0]}"\n')
+        a = args("treasury", "--reserve", "0", "--own-box", "--phrase-file", path, "--send", "--yes",
+                 "--state-file", state_path())
+        os.chmod(path, 0o640)
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(kp.Fail, "owner-only"):
+                kp.run(self.node(), a)
+
+    def test_the_node_s_id_must_be_the_one_computed_here(self):
+        node = self.node()
+        node.check_id = bid("another id")
+        out, err = run(node, "treasury", "--reserve", "0", "--own-box", "--phrase-file", env_of(0), "--send", "--yes",
+                       "--state-file", state_path())
+        self.assertRegex(str(err), "the node's check gives the id " + bid("another id") + ", but this tool computed "
+                                   "[0-9a-f]{64} for the transaction it signed; not sent")
+        self.assertEqual(node.sent(), [])
+
+    def test_only_a_keeper_box_of_the_phrase_key_is_signed(self):
+        a = args("treasury", "--own-box", "--phrase-file", env_of(0))
+        kb = bx("K", 2 * N, KEEPER, TIP - 5)
+        tx, _ = kp.build_merge(self.boxes, TACC, TIP, MIN_FEE, kb)
+        with self.assertRaisesRegex(kp.Fail, "the keeper box is not at the phrase file's address; nothing signed"):
+            kp.sign_from_phrase(tx, self.boxes + [kb], a)
+        with self.assertRaisesRegex(kp.Fail, "the inputs do not match the boxes checked; nothing signed"):
+            kp.sign_from_phrase(tx, list(reversed(self.boxes)) + [kb], a)
+        tx, _ = kp.build_merge(self.boxes, TACC, TIP, MIN_FEE, self.kb)
+        signed, txid = kp.sign_from_phrase(tx, self.boxes + [self.kb], a)
+        self.assertEqual(txid, kp.b2b(kp.tx_bytes_to_sign(tx)).hex())
+        kp.same_transaction(tx, signed)
+
+    def test_no_secret_reaches_the_output_or_the_state(self):
+        path, sp = env_of(0), state_path()
+        node = self.node()
+        code, out, err = main_with(node, ["treasury", "--reserve", "0", "--own-box", "--phrase-file", path, "--send",
+                                          "--yes", "--state-file", sp])
+        self.assertEqual(code, 0, err)
+        with open(sp) as f:
+            state = f.read()
+        w = tsecret(0)
+        seed = kp.bip39_seed(THROWAWAY[0][0], "")
+        posted = json.dumps(node.posts)
+        for text in (out, err, state, posted):
+            self.assertFalse(leaks(text, THROWAWAY[0][0]))
+            for secret in (f"{w:064x}", seed.hex(), str(w)):
+                self.assertNotIn(secret, text)
+
+    def test_help_and_docstring_describe_the_phrase_file(self):
+        saved = os.environ.get("COLUMNS")
+        self.addCleanup(lambda: os.environ.pop("COLUMNS") if saved is None else os.environ.update(COLUMNS=saved))
+        os.environ["COLUMNS"] = "10000"                # no wrapping, which would cut --api-key-file at a hyphen
+        flat = " ".join(kp.parser().format_help().split())
+        for s in ("--phrase-file FILE", "KEEPER_MNEMONIC=<the words>", "KEEPER_EXPECTED_ADDRESS=<address>",
+                  "KEEPER_MNEMONIC_PASSWORD=<BIP39 passphrase, default none>", "owner-only (chmod 600)",
+                  "checked against the BIP39 English word list and its checksum", "Not with --api-key-file",
+                  "Not with --phrase-file", "m/44'/429'/0'/0/0"):
+            self.assertIn(s, flat)
+        doc = " ".join(kp.__doc__.split())
+        for s in ("Phrase file (--phrase-file FILE)", "m/44'/429'/0'/0/0", "Ergo issue 1627",
+                  "KEEPER_MNEMONIC_PASSWORD=<the BIP39 passphrase>", "with no node wallet and no API key",
+                  "never printed, logged or written anywhere"):
+            self.assertIn(s, doc)
+        self.assertNotIn("\u2014", kp.__doc__ + flat)
+
+
 if __name__ == "__main__":
     unittest.main()
