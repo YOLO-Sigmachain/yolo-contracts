@@ -50,7 +50,7 @@ Three things to know before reading them:
 - Forwards from the accumulation boxes into both funds were made at 30 second block times, up to 189 boxes in one transaction.
 - Merges of accumulation boxes were made with the tool in `10-keeper`: on a private test chain up to 190 boxes in one transaction, and on the public testnet on 10 December 2026 twenty merges of 1 to 150 boxes, unsigned and signed. Each merge on the testnet cost what the same merge had cost on the private chain.
 - A GPU mined 3,370 blocks of a private test chain through a stock Ergo stratum bridge: a 64-block difficulty period, a 2 minute limit on how far a block's timestamp may be ahead of a node's clock, a block cost limit of 1,500,000 and a relay limit of 1,000,000. Block time averaged 31 seconds and no block was rejected. That run used the older mining table height, block height / 4.
-- The public testnet has been mined at the current mining table size since 2 December 2026.
+- The public testnet has been mined at the current mining table size since 2 December 2026, by one GPU, with three stops of 6 to 32 hours.
 
 ## The public testnet
 
@@ -62,9 +62,9 @@ A public test network has been running since 2 December 2026. Its coins have no 
 | Explorer | <https://testnet-explorer.yolochain.org> |
 | Node API, a limited set of routes | <https://testnet-node.yolochain.org/info> (answers `"network": "testnet"`) |
 
-The node API serves chain info, block and header reads, indexed queries for boxes, tokens, transactions and balances, and transaction submission at `/transactions/bytes`. Wallet, peer and mining routes are not served.
+The node API serves twelve calls: `/info`, `/blocks/at/{height}` (block ids), `/blocks/lastHeaders/{n}` (n up to 99), `/blockchain/indexedHeight`, `/blockchain/balance`, `/blockchain/transaction/byId` and `/byAddress`, `/blockchain/box/byId` and `/byTokenId`, `/blockchain/token/byId`, `/utxo/byId`, and transaction submission at `/transactions/bytes`. Full blocks and unspent boxes by address are not served; use the explorer for those. Wallet, peer and mining routes are not served.
 
-**You cannot yet run your own node on this network.** No node build or testnet settings file has been published. The node source on the `main` branch of [yolo-node](https://github.com/YOLO-Sigmachain/yolo-node) still has the older mining table height, block height / 4, so it cannot follow the testnet. A matching source will be published.
+**You cannot yet run your own node on this network.** No node build or testnet settings file has been published. The `yolo-testnet.conf` in the node source is a base file, not the public testnet's settings. The node source on the `main` branch of [yolo-node](https://github.com/YOLO-Sigmachain/yolo-node) still has the older mining table height, block height / 4, so it cannot follow the testnet. A matching source will be published. Do not try to match the testnet by changing settings on a build from `main`: that source has no setting for the 1,527,810 offset, and it ignores an unknown key in `ergo.chain.powScheme` without a message.
 
 The testnet's genesis holds all five contracts: emission v1.5, the two accumulation contracts v2.3, and the treasury and liquidity fund contracts v2.2. The fund contracts in this repository are now v2.3; [docs/launch-contracts.md](docs/launch-contracts.md#what-the-public-testnet-runs) lists the differences.
 

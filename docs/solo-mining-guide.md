@@ -2,7 +2,7 @@
 
 **Status: 23 Dec 2026.** The steps were written from runs on private test chains, including GPU runs. A public testnet has run since 2 December 2026: seed node `testnet-seed.yolochain.org:9120`, explorer <https://testnet-explorer.yolochain.org>, a limited node API at <https://testnet-node.yolochain.org/info>. Its coins have no value and it may be reset. There is no mainnet.
 
-**You cannot yet mine on the public testnet yourself.** No node build or testnet settings file has been published, and the node source on the `main` branch of [yolo-node](https://github.com/YOLO-Sigmachain/yolo-node) still has the older mining table height, block height / 4, so it cannot follow the testnet. A matching source will be published.
+**You cannot yet mine on the public testnet yourself.** No node build or testnet settings file has been published, and the node source on the `main` branch of [yolo-node](https://github.com/YOLO-Sigmachain/yolo-node) still has the older mining table height, block height / 4, so it cannot follow the testnet. The `yolo-testnet.conf` in the node source is a base file, not the public testnet's settings. A matching source will be published. Do not try to match the testnet by changing settings on a build from `main`: that source has no setting for the 1,527,810 offset, and it ignores an unknown key in `ergo.chain.powScheme` without a message.
 
 ## What you run
 
@@ -25,7 +25,7 @@ YOLO uses the same proof-of-work as Ergo (Autolykos v2), so Ergo GPU miners can 
 
 ## 1. Node
 
-No node jar or network settings file for the public testnet is published. What can be run today is a private test chain, built from the source on `main`, which has the older mining table height.
+No node jar or network settings file for the public testnet is published. What can be run today is a private test chain, from the test build on the [yolo-node releases page](https://github.com/YOLO-Sigmachain/yolo-node/releases) or built from the source on `main`; both have the older mining table height.
 
 Your config file must include the network settings file, for example with a first line `include "<network-config>.conf"`. Then add a mining section:
 
@@ -43,6 +43,8 @@ scorex {
   }
 }
 ```
+
+On a private chain that you mine alone, include `yolo-devnet.conf` and add `offlineGeneration = true` to the `node` block; see below.
 
 Keep the API on `127.0.0.1`. Nothing outside your machine needs to reach it.
 
@@ -127,7 +129,7 @@ node start-yolo.js
 
 Tested on 19 and 20 Nov 2026 with one NVIDIA RTX 3080 on a private test chain, through the bridge above. That chain ran on the node's older settings: a 128-block difficulty period and a 5 minute timestamp limit. SOAT then mined 3,370 blocks on a second test chain at the launch settings of that date on 23 and 24 Nov 2026, with no block rejected. Both chains used the older pow height, the block height divided by 4, so the table held 2^26 entries (2 GiB) and the results in the table below are at that size.
 
-At the current table sizes: on 1 Dec 2026 one RTX 3080 (10 GB) under Windows with an unmodified SOAT Miner mined 199 blocks of a private chain with a divisor of 32 and an offset of 1,587,197 (not the testnet's 1,527,810; chosen so the table grew within 100 blocks), with a 5.43 GB and then a 5.70 GB table. It rebuilt the table in 4.1 to 4.6 seconds and used about 1.2 GB of card memory beyond the table. On the public testnet the project mines with SOAT through the bridge above, at the 5.17 GB table size.
+At the current table sizes: on 1 Dec 2026 one RTX 3080 (10 GB) under Windows with an unmodified SOAT Miner mined 199 blocks of a private chain with a divisor of 32 and an offset of 1,587,197 (not the testnet's 1,527,810; chosen so the table grew within 100 blocks), with a 5.43 GB and then a 5.70 GB table. It rebuilt the table in 4.1 to 4.6 seconds and used about 1.2 GB of card memory beyond the table. On the public testnet the project mines with SOAT through the bridge above, with the one-line fix under [Known issues](#known-issues), at the 5.17 GB table size.
 
 | Miner | Source | Result |
 |---|---|---|
