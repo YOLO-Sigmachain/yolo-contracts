@@ -4,7 +4,7 @@ YOLO SigmaChain is a planned proof-of-work blockchain forked from the Ergo node 
 
 This repository holds the five contracts that exist from the first block, their tests, and the tool the fund signers use.
 
-**Status, 10 December 2026: a public testnet is running. There is no mainnet.** The contracts and the node also run on private test chains. See [The public testnet](#the-public-testnet).
+**Status, 23 December 2026: a public testnet is running. There is no mainnet, and no node or wallet build for the testnet has been published.** The contracts and the node also run on private test chains. See [The public testnet](#the-public-testnet).
 
 [Parameters](#parameters) · [Public testnet](#the-public-testnet) · [Launch contracts](#the-launch-contracts) · [Documents](#documents) · [Related repositories](#related-repositories)
 
@@ -13,6 +13,7 @@ This repository holds the five contracts that exist from the first block, their 
 | Parameter | Value |
 |---|---|
 | Proof-of-work | Autolykos v2 |
+| Mining table height | 1,527,810 + block height / 32, rounded down, in place of the block height. The table starts at 5.17 GB. The node source on `main` still has an older rule; see [The public testnet](#the-public-testnet) |
 | Block time | 30 seconds |
 | Block reward | 37.5 YOLO for the first 1,051,200 blocks (one year), 18.75 in year 2, 9.375 in year 3. From block 3,153,600 it is 4.6875 YOLO per block |
 | Last emission payout | Height 26,258,941, about 25 years. After that, miners are paid by transaction fees and storage rent |
@@ -38,8 +39,8 @@ How each transaction works, with a diagram per transaction: [docs/launch-contrac
 
 Three things to know before reading them:
 
-- **The signer keys in the two fund contracts are public test keys.** Their secrets are in the test suites. They are replaced before genesis. The node refuses to start on a fund contract that holds them, unless the setting `allowTestSignerKeys` is true. Only the local devnet settings file turns it on.
-- **The three NFT ids are placeholders in the source.** They are fixed when the genesis state is built.
+- **The signer keys in the two fund contracts in this repository are public test keys.** Their secrets are in the test suites. The public testnet's genesis was built with three other keys, used on the testnet only. Mainnet needs keys of its own before genesis. The node refuses to start on a fund contract that holds the public test keys, unless the setting `allowTestSignerKeys` is true. Only the local devnet settings file turns it on.
+- **The three NFT ids are placeholders in the source.** They are fixed when a genesis state is built.
 - **The liquidity fund whitelist gives public notice, not control of use.** The same signers who spend can add destinations. Once funds reach an exchange or a bridge, no contract on YOLO controls them.
 
 ## What has been tested
@@ -48,19 +49,29 @@ Three things to know before reading them:
 - On private test chains the node paid the 93 / 4 / 3 split on every block, and the 2,880 block miner lock held.
 - Forwards from the accumulation boxes into both funds were made at 30 second block times, up to 189 boxes in one transaction.
 - Merges of accumulation boxes were made with the tool in `10-keeper`: on a private test chain up to 190 boxes in one transaction, and on the public testnet on 10 December 2026 twenty merges of 1 to 150 boxes, unsigned and signed. Each merge on the testnet cost what the same merge had cost on the private chain.
-- A GPU mined 3,370 blocks through a stock Ergo stratum bridge at the launch settings: a 64-block difficulty period, a 2 minute limit on how far a block's timestamp may be ahead of a node's clock, a block cost limit of 1,500,000 and a relay limit of 1,000,000. Block time averaged 31 seconds and no block was rejected.
+- A GPU mined 3,370 blocks of a private test chain through a stock Ergo stratum bridge: a 64-block difficulty period, a 2 minute limit on how far a block's timestamp may be ahead of a node's clock, a block cost limit of 1,500,000 and a relay limit of 1,000,000. Block time averaged 31 seconds and no block was rejected. That run used the older mining table height, block height / 4.
+- The public testnet has been mined at the current mining table size since 2 December 2026.
 
 ## The public testnet
 
-A public test network has been running since December 2026. Its coins have no value and it may be reset.
+A public test network has been running since 2 December 2026. Its coins have no value and it may be reset.
 
-- Node API, read only: `https://testnet-node.yolochain.org/info` (answers `"network": "testnet"`).
-- Explorer: `https://testnet-explorer.yolochain.org`.
+| | |
+|---|---|
+| Seed node | `testnet-seed.yolochain.org:9120` |
+| Explorer | <https://testnet-explorer.yolochain.org> |
+| Node API, a limited set of routes | <https://testnet-node.yolochain.org/info> (answers `"network": "testnet"`) |
+
+The node API serves chain info, block and header reads, indexed queries for boxes, tokens, transactions and balances, and transaction submission at `/transactions/bytes`. Wallet, peer and mining routes are not served.
+
+**You cannot yet run your own node on this network.** No node build or testnet settings file has been published. The node source on the `main` branch of [yolo-node](https://github.com/YOLO-Sigmachain/yolo-node) still has the older mining table height, block height / 4, so it cannot follow the testnet. A matching source will be published.
+
+The testnet's genesis holds all five contracts: emission v1.5, the two accumulation contracts v2.3, and the treasury and liquidity fund contracts v2.2. The fund contracts in this repository are now v2.3; [docs/launch-contracts.md](docs/launch-contracts.md#what-the-public-testnet-runs) lists the differences.
 
 ## What does not exist yet
 
-- A published list of seed nodes, and node builds for the public testnet. The one release of `yolo-node` is a test build for a private devnet on your own machine; it does not join the public testnet.
-- A mainnet starting difficulty. The testnet has its own, which is set.
+- A node build, a settings file and matching node source for the public testnet. The one release of `yolo-node` is a test build for a private devnet on your own machine; it does not join the public testnet.
+- A mainnet, and a mainnet starting difficulty.
 - Final signer keys for the treasury and the liquidity fund.
 - Published wallet builds. The wallet repositories hold source only; they have no releases.
 

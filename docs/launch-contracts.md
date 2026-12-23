@@ -1,10 +1,29 @@
 # YOLO SigmaChain launch contracts
 
-Status: draft, 2026-11-22. Describes the contracts as they are in this repo. Nothing is deployed on a public network.
+Status: draft, updated 2026-12-23. Describes the contracts as they are in this repo. All five are in the genesis of the public testnet, which has run since 2 December 2026, in the versions listed below. Nothing is deployed on a mainnet: there is none yet.
+
+## What the public testnet runs
+
+| Contract | Version in the testnet genesis | Version in this repo |
+|---|---|---|
+| `emission.es` | v1.5 | v1.5 |
+| `treasury_accumulation.es`, `lp_accumulation.es` | v2.3 | v2.3 |
+| `treasury_governance.es`, `lp_fund.es` | v2.2 | v2.3 |
+
+The testnet trees carry testnet NFT ids, and the two fund contracts hold three signer keys used only on the testnet, not the public test keys in this repo.
+
+The fund contracts v2.2 differ from the v2.3 described below in two constants:
+
+| | v2.2 (testnet) | v2.3 (this repo) |
+|---|---|---|
+| Wait after the recorded height | 8,640 blocks | 9,360 blocks |
+| How far the recorded height may be below the including block | 10 blocks | 720 blocks |
+
+So on the testnet a treasury payment is payable 8,641 to 28,800 blocks after its recorded height, and a liquidity fund whitelist entry is usable once it is more than 8,640 blocks old. The signing tool in `09-fund-signing` matches v2.3 and refuses to run against the testnet's funds; they need the tool as it was before v2.3.
 
 This document explains, transaction by transaction, how the five launch contracts move the block reward from the emission box to the miner, the treasury and the liquidity (LP) fund, and how money leaves the two funds.
 
-**Before genesis.** The three signer keys compiled into the two fund contracts today are public test keys. Their secrets are in this repo's test files (for example `02-treasury-tests/tests/keygen.rs`). They must be replaced before genesis. The NFT ids are placeholders in the source (`TREASURY_NFT_ID_PLACEHOLDER` and the like) and are fixed when the genesis state is built.
+**Before mainnet genesis.** The three signer keys compiled into the two fund contracts in this repo are public test keys. Their secrets are in this repo's test files (for example `02-treasury-tests/tests/keygen.rs`). They must be replaced before mainnet genesis. The NFT ids are placeholders in the source (`TREASURY_NFT_ID_PLACEHOLDER` and the like) and are fixed when a genesis state is built.
 
 ## The short version
 
@@ -388,7 +407,7 @@ All block counts at 30 second blocks.
 
 ## What signers and keepers should know
 
-- **Two of three, same keys for both funds.** Every fund action needs two of the three keys, and the treasury and LP fund contracts hold the same three. Today these are the public test keys; they must be replaced before genesis. The node's start-up check refuses these three public test keys in either fund contract unless `allowTestSignerKeys = true`, a setting only the devnet config uses; with it set, the node logs an error at every start.
+- **Two of three, same keys for both funds.** Every fund action needs two of the three keys, and the treasury and LP fund contracts hold the same three. In this repo these are the public test keys; they must be replaced before mainnet genesis. The node's start-up check refuses these three public test keys in either fund contract unless `allowTestSignerKeys = true`, a setting only the devnet config uses; with it set, the node logs an error at every start.
 - **Who pays the fee.** The proposer pays from a plain key box for forward, freeze, unfreeze, approve, cancel and whitelist-add. The fund pays for treasury execute and LP spend. `cosign` refuses if the second signer's wallet could sign the fee box.
 - **How long a round may take.** Every action, approve and whitelist-add included, must reach a block within 720 blocks (about 6 hours) of being built; execute also stops at the end of its window. Whoever holds a fully signed approve or whitelist-add can broadcast it until that deadline. To withdraw it sooner, two signers move the fund box first (a forward, or any other action), which makes the signed transaction invalid; a treasury approval that has landed can still be cancelled, a whitelist entry that has landed can never be removed.
 - **Forwards grow in cost faster than in size.** Each accumulation box's script reads every input of the transaction, so the cost of a forward grows roughly with the square of the number of boxes. On a test chain on 24 November 2026, at the launch settings (relay cost limit 1,000,000, block cost limit 1,500,000), a forward of 189 boxes confirmed for each fund, and one of 190 boxes was refused at cost 1,004,788. The relay limit is `maxTransactionCost` in `yolo-testnet.conf`. The tool forwards up to 50 by default (`--max-boxes`).
@@ -425,7 +444,7 @@ Paths: consolidation, a keeper merge into one box at the same script, which may 
 
 ### Treasury fund: `02-treasury-tests/treasury_governance.es`
 
-Guards the treasury box, identified by the treasury NFT at tokens(0). Every path needs two of three signatures. The three signer keys in this file today are public test keys and must be replaced before genesis; `treasuryNftId` is fixed when the genesis state is built.
+Guards the treasury box, identified by the treasury NFT at tokens(0). Every path needs two of three signatures. The three signer keys in this file today are public test keys and must be replaced before mainnet genesis; `treasuryNftId` is fixed when the genesis state is built.
 
 | Register | Type | Meaning |
 |---|---|---|
@@ -440,7 +459,7 @@ Paths: 1 approval; 2 execution; 3 cancellation; 4 consolidation, used by forward
 
 ### LP fund: `03-lp-fund-tests/lp_fund.es`
 
-Guards the LP fund box, identified by the LP NFT at tokens(0). Every path needs two of three signatures. The three signer keys in this file today are public test keys and must be replaced before genesis; `lpNftId` is fixed when the genesis state is built.
+Guards the LP fund box, identified by the LP NFT at tokens(0). Every path needs two of three signatures. The three signer keys in this file today are public test keys and must be replaced before mainnet genesis; `lpNftId` is fixed when the genesis state is built.
 
 | Register | Type | Meaning |
 |---|---|---|

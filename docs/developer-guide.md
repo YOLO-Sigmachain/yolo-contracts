@@ -1,6 +1,6 @@
 # Building on YOLO: what differs from Ergo
 
-**Status: 22 Nov 2026.** Written when YOLO had run only on private test chains. A public testnet has run since December 2026 (see the README for its node API and explorer); this guide has not been revised for it and lists no seed nodes or downloads.
+**Status: 23 Dec 2026.** A public testnet has run since 2 December 2026. There is no mainnet. See [Getting a test node](#getting-a-test-node) for its addresses and for what has not been published yet.
 
 ## The short version
 
@@ -19,9 +19,11 @@ What changes:
 | Storage fee factor at launch | 1,250,000 | 300,000 |
 | Storage rent claims | anyone can make one | each claim must be attested by the block's miner (rule 308) |
 | Address prefix | testnet 16, mainnet 0 | testnet 16, mainnet 32 |
-| Proof-of-work height input | block height | block height / 4 |
+| Proof-of-work height input | block height | 1,527,810 + block height / 32, rounded down |
 | Default API port | 9053 mainnet, 9052 testnet | 9153 |
 | Default peer port | 9030 mainnet | 9120 |
+
+The proof-of-work height rule above is the one the public testnet runs. The node source on the `main` branch of [yolo-node](https://github.com/YOLO-Sigmachain/yolo-node) still uses block height / 4 and cannot follow the testnet. A matching source will be published.
 
 ## Time: everything that counts blocks runs 4 times faster
 
@@ -45,7 +47,7 @@ Check every height constant when you port a contract: timelocks, oracle epochs, 
 ## Scripts
 
 - **Sigma 6.0 from the first block.** The 6.0 types and methods are available without waiting for activation. Not every 6.0 method has been run on a YOLO test chain yet.
-- **`Header.checkPow` does not work for YOLO headers.** It computes proof-of-work with the block height, and YOLO uses height / 4. A contract that verifies YOLO headers must use `Global.powHit` and pass the height divided by 4 itself, and the table size N for that same value.
+- **`Header.checkPow` does not work for YOLO headers.** It computes proof-of-work with the block height, and YOLO uses the pow height 1,527,810 + height / 32 (whole-number division). The two are equal only at block 1,577,094. A contract that verifies YOLO headers must use `Global.powHit`, compute the pow height itself and pass it as 4 big-endian bytes, with the table size N for that same pow height. N is 161,503,965 from block 1 to block 262,079, 169,579,095 from block 262,080, and 178,057,950 from block 1,900,480; Autolykos' `calcN` gives every later value.
 - **`CONTEXT.headers` and `preHeader`** work as on Ergo.
 - **EIP-27 re-emission does not exist on YOLO.** Its rules are switched off for the life of the chain.
 
@@ -87,7 +89,7 @@ These are policies of a YOLO node, not consensus rules. A block that breaks them
 Same routes as Ergo v6.0.8. Some return different or extra fields:
 
 - `/info` reports `network: "testnet"`. The node accepts the YOLO settings only with network type `testnet`, so this holds on every YOLO network unless that check changes.
-- `/mining/candidate` returns `h` as block height / 4. `msg` still commits to the real height.
+- `/mining/candidate` returns `h` as the pow height, 1,527,810 + block height / 32 (a node built from `main` returns block height / 4). `msg` still commits to the real height.
 - `/emission/at/{height}` reports the YOLO schedule and adds `treasuryReward`, `lpReward` and `blockReward`. `minerReward` is the miner's 93% share. `reemitted` is always 0.
 - `/emission/scripts` returns five addresses: `emission`, `treasuryAccumulation`, `lpAccumulation`, `treasuryFund` and `lpFund`. Ergo's two re-emission addresses are not returned.
 - `/mining/rewardAddress` also returns `coinbaseRewardAddress`, the 2,880-block address that block rewards are paid to. `rewardAddress` is still the 720-block address used for fees.
@@ -97,7 +99,7 @@ Same routes as Ergo v6.0.8. Some return different or extra fields:
 ## Supply and units
 
 - 1 YOLO = 1,000,000,000 nanoYOLO, the same nine decimals as ERG.
-- Total supply on the current devnet settings is 177,291,451 YOLO: 177,291,250 in the emission box, 100 in each of the two fund boxes, and 1 in the genesis no-premine proof box. There is no founders' allocation. These genesis values are settings and are not yet fixed for the public testnet.
+- Total supply on the current devnet settings is 177,291,451 YOLO: 177,291,250 in the emission box, 100 in each of the two fund boxes, and 1 in the genesis no-premine proof box. There is no founders' allocation. The public testnet's genesis uses the same four values. They are settings; mainnet has none yet.
 - The emission contract releases the 177,291,250 over about 25 years: 93% to miners, 4% to the treasury and 3% to the liquidity fund.
 - The block reward is 37.5 YOLO for the first 1,051,200 blocks (one year), 18.75 YOLO in the second year and 9.375 YOLO in the third. From height 3,153,600 it is 4.6875 YOLO, until the emission box runs out at height 26,258,941.
 - The no-premine proof box has a script that no key can spend. Like any box, it can be charged storage rent after a year.
@@ -109,17 +111,27 @@ Same routes as Ergo v6.0.8. Some return different or extra fields:
 | ErgoScript compilers | Yes | Same language and tree format |
 | appkit, sigma-rust, Fleet | Mostly | Point at a YOLO node. Stock sigma-rust refuses address prefix 32; the YOLO fork of sigma-rust adds it. Prefix 32 has not been tested with appkit or Fleet |
 | Ergo node wallet API | Yes | Built into the YOLO node |
-| Kadia Explorer (arkadianet) | Yes, with changes | Adapted for YOLO and run against a private test chain. Not hosted yet |
-| Ergo explorer backend (Postgres) | Yes, with changes | Forked for YOLO with its GraphQL server, to serve the web wallet. Run for 6 hours at 30 s blocks with forced forks. Not hosted yet |
-| Minotaur wallet | Fork only | Stock Minotaur does not work with YOLO. A fork, Yolo Mobile Wallet, is built with a signing library that writes prefix 32. Tested in a desktop browser against a live test node (create, receive, send). Not yet run on a phone, and not published yet |
-| Nautilus wallet | Fork only | Stock Nautilus does not work with YOLO. A fork, Yolo Web Wallet, is built and was hand tested in Firefox on a test chain (send and token mint). Mainnet prefix 32 is covered by unit tests only |
-| Fund signing (2-of-3) | Yes | `09-fund-signing/fundsign.py`, run on devnets with test keys and with keys held in node wallets |
-| GPU miners for Ergo | Yes, one tested | SOAT Miner 0.2.18 mined at about 150 MH/s on one RTX 3080 through a stock Ergo stratum bridge, on a private test chain. Not every Ergo miner runs well on YOLO; see `solo-mining-guide.md` |
+| Kadia Explorer (arkadianet) | Yes, with changes | Adapted for YOLO. Hosted for the public testnet at <https://testnet-explorer.yolochain.org> |
+| Ergo explorer backend (Postgres) | Yes, with changes | Forked for YOLO with its GraphQL server, to serve the web wallet. Run for 6 hours at 30 s blocks with forced forks. Hosted for the public testnet |
+| Minotaur wallet | Fork only | Stock Minotaur does not work with YOLO. A fork, Yolo Mobile Wallet, is built with a signing library that writes prefix 32. Tested in a desktop browser against a live test node (create, receive, send). A build for the public testnet has been run on a phone. Not published yet |
+| Nautilus wallet | Fork only | Stock Nautilus does not work with YOLO. A fork, Yolo Web Wallet, is built and was hand tested in Firefox on a test chain (send and token mint) and has been used on the public testnet. No build is published. Mainnet prefix 32 is covered by unit tests only |
+| Fund signing (2-of-3) | Yes | `09-fund-signing/fundsign.py`, run on devnets with test keys and with keys held in node wallets, and on the public testnet. The testnet's funds are on contracts v2.2 and need the tool as it was before v2.3 |
+| GPU miners for Ergo | Yes, one tested | SOAT Miner 0.2.18 mined at about 150 MH/s on one RTX 3080 through a stock Ergo stratum bridge, on a private test chain under the older height / 4 rule (a 2 GiB table). Under the current rule the table starts at 5.17 GB; see `solo-mining-guide.md`. Not every Ergo miner runs well on YOLO |
 
 ## Getting a test node
 
-There is no download, seed list or faucet yet. A public testnet has run since December 2026 (see the README). The YOLO testnet settings file in the node lists no seed nodes and leaves the genesis unset, so a node started on it alone refuses to start. No YOLO mainnet settings file exists yet. Until node builds and a seed list for the public testnet are published, the only way to run a node of your own is a private devnet built from the fork source.
+The public testnet has run since 2 December 2026. Its coins have no value and it may be reset.
+
+| | |
+|---|---|
+| Seed node | `testnet-seed.yolochain.org:9120` |
+| Explorer | <https://testnet-explorer.yolochain.org> |
+| Node API, a limited set of routes | <https://testnet-node.yolochain.org/info> |
+
+You can read the chain and submit transactions through the node API. It serves chain info, block and header reads, indexed queries for boxes, tokens, transactions and balances, and `/transactions/bytes`. Wallet, peer and mining routes are not served.
+
+There is no download or faucet yet, and you cannot yet run your own node on the testnet. No build or testnet settings file has been published, and the source on `main` has the older proof-of-work height rule. The `yolo-testnet.conf` packaged with that source also lists no seed nodes, leaves the genesis unset (so a node started on it alone refuses to start) and sets the network magic bytes to "YOLO", while the public testnet uses "YOLT". No YOLO mainnet settings file exists yet. Until a matching source and builds are published, the only node you can run is a private devnet built from the fork source.
 
 In the devnet settings file, the two fund contracts hold public test signer keys, and the file sets `ergo.chain.yolo.emission.allowTestSignerKeys = true`. Without that setting the node refuses to start on those keys. It is false by default and must stay false on any public network. This check is in the node and unit tested, but not yet run on a live chain.
 
-A YOLO node uses its own network magic bytes ("YOLO" in ASCII) and its own data folder, `.yolo`, so it does not open an Ergo database.
+A YOLO node uses its own network magic bytes and its own data folder, `.yolo`, so it does not open an Ergo database. The magic bytes are "YOLT" in ASCII on the public testnet and "YOLO" in the packaged settings.

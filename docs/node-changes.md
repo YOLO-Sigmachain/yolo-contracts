@@ -4,6 +4,8 @@ The YOLO SigmaChain node is a fork of the Ergo reference node. It starts from Er
 
 Paths are relative to the root of the node repository. Line numbers are those of the current tree and can move.
 
+**This document describes the node source on the `main` branch.** The public testnet, running since 2 December 2026, uses a newer mining table height, 1,527,810 + block height / 32 rounded down, in place of the block height / 4 described in section 7, and the network magic bytes "YOLT" in place of "YOLO". The source on `main` cannot follow the testnet. A matching source will be published.
+
 ## 1. Summary
 
 "Switch" means the change acts only when `ergo.chain.yolo.enabled = true`. "Plain run" means it also acts on a node started with Ergo's own settings.
