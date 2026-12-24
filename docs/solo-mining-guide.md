@@ -134,7 +134,7 @@ At the current table sizes: on 1 Dec 2026 one RTX 3080 (10 GB) under Windows wit
 | Miner | Source | Result |
 |---|---|---|
 | [SOAT Miner](https://github.com/blindrun/soat-miner) 0.2.18 | Open, MIT, no fee | Steady at about 150 MH/s. After the first difficulty change at block 257, about 1,670 blocks mined at an average of 29.7 seconds, no rejected blocks. Recommended |
-| Rigel 1.19.1 | Closed | Shows about 190 MH/s, but drops to about 30 MH/s for minutes at a time on YOLO. Not recommended until that is understood |
+| Rigel 1.19.1 and 1.23.2 | Closed, 1% fee | Not usable on YOLO. Runs at about 190 MH/s until the pow height changes, then drops or stops. On the public testnet on 23 Dec 2026, version 1.23.2 slowed to under 60 MH/s at one change and stopped hashing at the next, until it was restarted. Reported to its developer |
 | Other Ergo miners | | Not tested yet |
 
 SOAT, on Windows (the Linux build takes the same options):
