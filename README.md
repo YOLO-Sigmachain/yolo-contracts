@@ -4,7 +4,7 @@ YOLO SigmaChain is a planned proof-of-work blockchain forked from the Ergo node 
 
 This repository holds the five contracts that exist from the first block, their tests, and the tool the fund signers use.
 
-**Status, 23 December 2026: a public testnet is running. There is no mainnet, and no node or wallet build for the testnet has been published.** The contracts and the node also run on private test chains. See [The public testnet](#the-public-testnet).
+**Status, 1 January 2027: a public testnet is running. Testnet builds of the browser wallet and the Android wallet are published. There is no mainnet, and no node build for the testnet has been published.** The contracts and the node also run on private test chains. See [The public testnet](#the-public-testnet).
 
 [Parameters](#parameters) · [Public testnet](#the-public-testnet) · [Launch contracts](#the-launch-contracts) · [Documents](#documents) · [Related repositories](#related-repositories)
 
@@ -66,6 +66,8 @@ The node API serves twelve calls: `/info`, `/blocks/at/{height}` (block ids), `/
 
 **You cannot yet run your own node on this network.** No node build or testnet settings file has been published. The `yolo-testnet.conf` in the node source is a base file, not the public testnet's settings. The node source on the `main` branch of [yolo-node](https://github.com/YOLO-Sigmachain/yolo-node) still has the older mining table height, block height / 4, so it cannot follow the testnet. A matching source will be published. Do not try to match the testnet by changing settings on a build from `main`: that source has no setting for the 1,527,810 offset, and it ignores an unknown key in `ergo.chain.powScheme` without a message.
 
+**Wallets for this network** are published as pre-releases: the browser wallet, for Firefox and Chrome, on the [yolo-wallet-web releases page](https://github.com/YOLO-Sigmachain/yolo-wallet-web/releases), and the Android wallet on the [yolo-wallet-mobile releases page](https://github.com/YOLO-Sigmachain/yolo-wallet-mobile/releases). They are test builds. Make a new recovery phrase in them, never one that holds real funds: YOLO uses the same kind of keys as Ergo.
+
 The testnet's genesis holds all five contracts: emission v1.5, the two accumulation contracts v2.3, and the treasury and liquidity fund contracts v2.2. The fund contracts in this repository are now v2.3; [docs/launch-contracts.md](docs/launch-contracts.md#what-the-public-testnet-runs) lists the differences.
 
 ## What does not exist yet
@@ -73,7 +75,7 @@ The testnet's genesis holds all five contracts: emission v1.5, the two accumulat
 - A node build, a settings file and matching node source for the public testnet. The one release of `yolo-node` is a test build for a private devnet on your own machine; it does not join the public testnet.
 - A mainnet, and a mainnet starting difficulty.
 - Final signer keys for the treasury and the liquidity fund.
-- Published wallet builds. The wallet repositories hold source only; they have no releases.
+- Wallet builds in an app store or extension store, and an iPhone build of the mobile wallet.
 
 ## Repository layout
 
